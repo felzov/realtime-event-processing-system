@@ -71,7 +71,9 @@ class _Link:
 
 
 class FaultProxy:
-    def __init__(self, upstream_host: str, upstream_port: int) -> None:
+    def __init__(self, upstream_host: str, upstream_port: int, *, port: int = 0) -> None:
+        """`port` 0: any free port. A fixed one where the client is told where to connect, as by
+        Kafka's advertised listener."""
         self.upstream = (upstream_host, upstream_port)
         self.host = "127.0.0.1"
         self.errors: list[BaseException] = []
@@ -83,7 +85,7 @@ class FaultProxy:
         # closed too instead of surviving the cut.
         self._cuts = 0
         self._stopped = False
-        self._listener = self._listen(0)
+        self._listener = self._listen(port)
         self.port: int = self._listener.getsockname()[1]
         self._start_accepting()
 
