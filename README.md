@@ -28,10 +28,14 @@ Phases 1 (event contract), 2 (ingest), 3 (consumer and durable aggregate), 4 (la
 
 Messages that are not counted, including events the database rejects, are kept in a `dead_letters`
 table, a transient database error is retried a few times before the consumer stops, and
-`make replay` publishes dead letters to the topic again (phase 6, ADR 0006). The failure tests in
-combination come in phase 7; the [component table](docs/architecture.md#components) has the build
-order. This is a learning project,
-not a production service.
+`make replay` publishes dead letters to the topic again (phase 6, ADR 0006). Phase 7 tests these
+guarantees under real failures: the consumer process killed (SIGKILL) at the moment its event is in
+PostgreSQL but its offset not yet committed, and inside a transaction; the database refusing
+connections, cutting them, or losing the answer to a `COMMIT`; the broker hanging or cutting
+connections at ingest and during the consumer's offset commit. The faults come from a small TCP
+proxy the tests run in front of PostgreSQL and in front of a second Kafka listener (ADR 0003 and
+ADR 0004, phase 7 updates). The [component table](docs/architecture.md#components) has the build
+order. This is a learning project, not a production service.
 
 - [Architecture](docs/architecture.md): target design, data flow, crash points, build order
 - [Architecture decision records](docs/adr/README.md)
@@ -156,8 +160,9 @@ make replay ARGS="--event-id <uuid> --execute"           # one event, published
 make replay ARGS="--since 2026-11-25T10:00:00Z --until 2026-11-25T11:00:00Z"
 ```
 
-`--since` and `--until` select by when a message was dead-lettered, as `[since, until)`, and need a
-UTC offset (`Z`). The output shows positions, reasons, event ids and counts, never a key or a value.
+`--since` and `--until` select by when a message was dead-lettered, as `[since, until)`, and need an
+explicit UTC offset (`Z`, or one such as `+01:00`). The output shows positions, reasons, event ids
+and counts, never a key or a value.
 Exit status: `0` when everything selected was published (or only listed); `1` when the broker did
 not confirm a message or the database could not be read; `2` for invalid arguments. Running the
 same replay again is safe: an event already counted is a duplicate the second time.
@@ -188,9 +193,29 @@ What to do per reason (`detail` says more, without values):
 - `/ready` does not detect a fatal producer error (ADR 0003, limitations), and an outage logs one
   warning per probe. A database outage takes ingest out of rotation too: one process serves both.
 - The database's timeouts are enforced by PostgreSQL: a server that stops answering after
-  accepting a connection (or a network that drops packets) holds a `/ready` probe or a query until
-  the operating system gives up on the socket, minutes rather than seconds. There is no client-side
-  socket timeout yet.
+  accepting a connection (or a network that drops packets) holds a `/ready` probe, a query or the
+  consumer until the operating system gives up on the socket, minutes rather than seconds. There is
+  no client-side socket timeout: against a server that hangs, TCP keepalives would not help either,
+  since the server's kernel still acknowledges the packets; only a deadline in the client would,
+  and psycopg's synchronous API has none.
+- A broker that stops answering (rather than refusing connections) is bounded at ingest: `503`
+  after about `KAFKA_DELIVERY_TIMEOUT_MS` + 1 s. In the consumer it is not: the synchronous offset
+  commit waits as long as the broker hangs. The session expires meanwhile; when the broker answers,
+  the commit is refused, logged as a WARNING, and the event is redelivered as a duplicate (ADR 0004,
+  phase 7 update). Nothing is lost or counted twice, but nothing progresses either. A broker that
+  refuses connections (a restart) while an offset commit is waiting, for longer than
+  `CONSUMER_SESSION_TIMEOUT_MS`, stops the consumer (status `1`, offset not committed:
+  `_WAIT_COORD`), so it needs a supervisor to restart it; a shorter refusal is waited out. A
+  refusal while the consumer is idle in `poll()` is not tested.
+- A killed consumer (SIGKILL, a crash, a lost machine) keeps its partitions until
+  `CONSUMER_SESSION_TIMEOUT_MS` runs out: 45 s by default, measured. Lowering it moves them sooner,
+  but evicts a consumer that misses heartbeats that long while alive, and at 6000 librdkafka's
+  default heartbeat interval (3 s) is half the session rather than the usual third. The setting
+  accepts 6000 to 1800000, the broker's default `group.min/max.session.timeout.ms`; a broker
+  configured otherwise is not followed.
+- `compose.yaml`'s second Kafka listener, `FAULTABLE` (127.0.0.1:9094, advertised as
+  127.0.0.1:19094), exists for the fault tests only: without the test proxy nothing listens on
+  19094, and a client given that address cannot connect.
 - The app's own `INFO` log lines are not shown under `make run` (no logging configuration yet);
   warnings and errors are. The consumer logs at `INFO`.
 - Database errors are logged by class and SQLSTATE only, never by message (it can repeat stored

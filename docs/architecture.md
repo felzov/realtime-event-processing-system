@@ -2,7 +2,9 @@
 
 This is the **target** design. Ingest, the consumer, the aggregates, the query API, the
 late-event policy, restart and rebalance handling, and the dead-letter path with replay are built
-(phases 1–6); the [component table](#components) says which phase builds each part. Decisions are recorded in [ADRs](adr/README.md).
+(phases 1–6), and tested against a killed process, a lost database and a lost broker (phase 7);
+the [component table](#components) says which phase builds each part. Decisions are recorded in
+[ADRs](adr/README.md).
 
 The broker is Apache Kafka 4.3.2 in KRaft mode, used through `confluent-kafka`; the consumer and
 the database access are synchronous ([ADR 0002](adr/0002-broker-and-client-stack.md)).
@@ -66,6 +68,12 @@ Each becomes a claim only when a test proves it. So far:
   `tests/unit/test_db_errors.py`, `tests/integration/test_consumer.py`). A replayed late event
   counts once after the limit is raised, a second replay is a duplicate, and conflicting duplicates
   are refused (`tests/unit/test_replay.py`, `tests/integration/test_replay.py`).
+- The same guarantees under real failures, phase 7 (`tests/integration/test_consumer.py`, through
+  `tests/integration/fault_proxy.py`): the consumer process killed at crash point B and inside a
+  transaction; the database refusing connections, the connection cut inside a transaction, and a
+  `COMMIT` whose answer is lost; the broker hung or cut at ingest (bounded `503`, or `202` with one
+  copy) and during the consumer's offset commit (a duplicate after the session expires, or a stop
+  without commit when the broker refuses connections that long).
 
 ## Consume, apply, commit
 
@@ -93,7 +101,7 @@ sequenceDiagram
     end
     Note over C: crash point A (anywhere before COMMIT)
     C->>DB: COMMIT
-    Note over C: database error, rolled back: class 22/23 is a database_rejected dead letter; any other is retried up to DB_APPLY_ATTEMPTS, then the consumer stops without committing
+    Note over C: database error, rolled back: class 22/23 is a database_rejected dead letter; a server or connection error is retried up to DB_APPLY_ATTEMPTS, then the consumer stops without committing; any other error stops it at once
     Note over C: conflicting_duplicate: dead letter in its own transaction, as above
     Note over C: crash point B
     C->>K: commit offset n + 1 for partition p
@@ -106,6 +114,13 @@ sequenceDiagram
 | B (after `COMMIT`, before the offset commit) | The effect is in PostgreSQL. The offset is not committed. | Kafka redelivers the event. | The `processed_events` insert conflicts, so the aggregate is not updated again. |
 | C (after the offset commit) | Both are committed. | The event is not redelivered. | Nothing to do. |
 | After a dead letter's `COMMIT`, before the offset commit | The dead letter is stored. The offset is not committed. | Kafka redelivers the message. | It is classified the same way, and its dead letter conflicts on the position (topic, partition, offset), so it is stored once. |
+| The answer to `COMMIT` lost (connection dropped) | The effect may or may not be in PostgreSQL; the consumer cannot tell. | Nothing restarts: the apply is retried in place (ADR 0006). | If it committed, the retry's `processed_events` insert conflicts: a duplicate. Tested with the answer dropped after a real commit. |
+| The broker stops answering during the offset commit | The effect is in PostgreSQL; the commit waits as long as the broker hangs. | The session expires; the late answer refuses the commit (`UNKNOWN_MEMBER_ID`, a WARNING), and the event is redelivered. | As for B: a duplicate. |
+| The broker refuses connections during the offset commit, past the session | The effect is in PostgreSQL; the commit fails with `_WAIT_COORD` and the consumer stops (status 1). | The restart reads the event again. | As for B: a duplicate. |
+
+A killed process (SIGKILL) is one of A, B or C, wherever it lands; its partitions move to another
+consumer, or to its restart, once `CONSUMER_SESSION_TIMEOUT_MS` runs out (45 s by default). A
+transaction it left open is never committed.
 
 Crash point B is the reason the pipeline needs deduplication even without client retries: the two
 commits go to two different systems and cannot be atomic. The alternative, storing offsets in
@@ -131,7 +146,7 @@ business rules.
 | Component | Responsibility | Built in phase | Status |
 |-----------|----------------|----------------|--------|
 | `domain/` | Event envelope and payload schemas, error codes, window assignment | 1 | Built |
-| Kafka in Docker Compose (`make up`, `make topics`) | Local broker; topic declared explicitly, auto-create off | 2 | Built |
+| Kafka in Docker Compose (`make up`, `make topics`) | Local broker; topic declared explicitly, auto-create off; a second listener (`FAULTABLE`) for the fault tests only | 2, 7 | Built |
 | `broker/` producer, ingest API (`POST /events`) | Validate, produce with `acks=all`, answer after the broker acknowledged | 2 | Built |
 | `/health`, `/ready` | Liveness; readiness of the broker, the topic, the producer's poll thread, and the database at the expected migration revision (own readiness engine, each check bounded) | 2, 3 | Built |
 | PostgreSQL in Docker Compose (`make up`) | Local database and the `_test` database for integration tests | 3 | Built |
@@ -142,5 +157,5 @@ business rules.
 | Late-event policy (`domain/lateness.py`) | An event counts only if `received_at − occurred_at` ≤ `ALLOWED_LATENESS_S`; the consumer skips late, future and unstamped events (dead-lettered and logged, offset committed); ingest rejects events from the future (ADR 0005) | 4 | Built |
 | Restart and rebalance handling | Restart resumes at the committed offset (tested); `cooperative-sticky` assignment; an offset commit refused by a membership change is a WARNING, not a failure; assignments and revocations logged (ADR 0004, decisions 9-12) | 5 | Built |
 | Dead-letter path and replay (`make replay`) | `dead_letters` table, written before the offset commit for invalid, late, future, unstamped, conflicting and database-rejected messages; transient database errors retried in place (`data/errors.py` classifies by SQLSTATE); `services/replay.py` publishes the selected dead letters (newest per message: event id, key and value, `conflicting_duplicate` refused, dry run by default) to the topic and waits for every delivery report | 6 | Built |
-| Failure tests | Process kill, database down, broker down | 7 | Not built |
+| Failure tests (`tests/integration/fault_proxy.py`) | Process killed at crash point B and inside a transaction; database refused, cut, `COMMIT` answer lost; broker hung, cut or refusing at ingest and during the offset commit | 7 | Built |
 | Guarantee and limitation docs, measurements | Written guarantees and a repeatable measurement script | 8 | Not built |

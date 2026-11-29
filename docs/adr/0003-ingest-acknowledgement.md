@@ -84,6 +84,24 @@ producer configuration of ADR 0002 and its default batching (`batch_size=1000`,
     any exception, logs it, and answers that request `publisher_failed`, so the poll thread keeps
     serving other requests.
 
+**Update 2026-11-29 (phase 7, slice 3):** the broker failing after the API connected is now tested,
+through a fault proxy on a second listener that advertises the proxy's address (`FAULTABLE` in
+`compose.yaml`; a proxy in front of the bootstrap address alone would be bypassed after the first
+request). The times were measured in the phase 7 spike with `delivery.timeout.ms` at
+`KAFKA_DELIVERY_TIMEOUT_MS`'s default (5 s; librdkafka's own is 300 s); each row's outcome is
+asserted in `tests/integration/test_consumer.py`:
+
+| Broker after the API connected | librdkafka | API |
+|---|---|---|
+| Stops answering, connection open | `_MSG_TIMED_OUT` after 6.0 s | `503 broker_unavailable` |
+| Connection cut before the broker got the request | reconnects, sends it again, delivered after 1.5 s | `202`, one copy |
+| Writes the message, its answer lost with the connection | the idempotent producer sends it again on a new connection; the broker drops the resend by its sequence number | `202`, one copy on the topic |
+
+None of these changes a decision. The third shows that idempotence (decision 3) covers a lost
+acknowledgement within one producer session, so the client has nothing to retry. A `503` still
+means "not confirmed", not "not written": a request held by a hung broker can reach it after it
+recovers, and the client's retry then makes a second copy that the consumer deduplicates.
+
 ## Consequences
 
 - The route reads top to bottom: validate, `await publish()`, map the outcome. The only thread
@@ -111,8 +129,8 @@ producer configuration of ADR 0002 and its default batching (`batch_size=1000`,
 - A **misspelt or missing topic** is not reported as such: librdkafka waits for the topic until
   `delivery.timeout.ms` and reports `_MSG_TIMED_OUT` (measured in phase 2 slice 1), so it looks
   like an outage (`503`). `/ready` checks that the topic exists (slice 4).
-- An **unresponsive** broker (connection open, no answers) is tested only in the ADR 0002 spike, not
-  in the test suite (deferred to phase 7, `PLAN.md` D5).
+- An **unresponsive** broker (connection open, no answers) was tested only in the ADR 0002 spike
+  until phase 7; it is in the test suite since (update above).
 
 ## Alternatives considered
 

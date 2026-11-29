@@ -161,6 +161,45 @@ keeps its rows indefinitely, so a replay of any age is deduplicated. Decision 13
 duplicate is also written to `dead_letters` before its offset is committed. The offset rule itself
 (decisions 1 and 3) is unchanged: a dead letter's transaction commits before its offset.
 
+**Update 2026-11-29 (phase 7):** the failure tests in combination ran against the real process,
+PostgreSQL and Kafka. No decision changes; what they showed:
+
+- *A killed consumer* (SIGKILL: no close, no leaving the group) keeps its partitions until
+  `session.timeout.ms` runs out: 45.0 s with librdkafka's default, 6.0 s with 6000 (measured).
+  It is a setting now, `CONSUMER_SESSION_TIMEOUT_MS`, default unchanged, limited to the broker's
+  default range (6000 to 1800000): below the minimum the broker answers `INVALID_SESSION_TIMEOUT`,
+  which librdkafka retries for ever as a non-fatal error, so the consumer would run without
+  partitions.
+- *Crash point B with a real process*: the process is frozen (SIGSTOP) until PostgreSQL holds more
+  applied events than the committed offset, then killed; the restart redelivers and the aggregates
+  stay exact. Killing at a random moment instead was not enough: with one synchronous commit per
+  event the window is one broker round trip, and that version of the test passed with
+  deduplication switched off.
+- *Killed inside the transaction*: PostgreSQL does not notice the dead client while the backend
+  waits on a lock, so the orphaned transaction lives on (bounded by the statement timeout), but it
+  never receives `COMMIT` and leaves nothing.
+- *The database connection lost*: refused connections are retried, then the consumer stops without
+  committing; a connection cut before the upsert is rolled back by the server and the retry applies
+  the event; a `COMMIT` whose answer is lost has committed, and the retry finds the event in
+  `processed_events` (decision 2) and changes nothing.
+- *The broker during the offset commit (decision 3)*, three cases, all tested:
+  - The connection cut before the commit is sent: librdkafka reconnects and the commit succeeds.
+    A cut while the commit is in flight is not tested: the commit shares its connection with the
+    fetches, so the proxy cannot aim at it.
+  - The broker stops answering: the synchronous commit blocks for as long as it hangs, with no
+    bound of its own (60 s and more, measured). The session runs out meanwhile, so when the broker
+    answers the commit is refused with `UNKNOWN_MEMBER_ID`, logged as decision 10 says, and the
+    event is redelivered as a duplicate.
+  - The broker refuses connections (a broker restart): the commit waits. If the broker is back
+    within the session, it succeeds (12 s refused against 45 s, measured). If not, librdkafka
+    loses the group coordinator and the commit fails with `_WAIT_COORD`. That is not a membership
+    change, so decision 6 applies: the consumer stops without committing, and its restart counts
+    the event as a duplicate.
+
+  The guarantee holds in every case; the consumer makes no progress while the broker is away, and
+  a refusal longer than `CONSUMER_SESSION_TIMEOUT_MS` while a commit is waiting stops it. An outage
+  while the consumer is idle in `poll()`, with no commit waiting, is not tested.
+
 ## Consequences
 
 - The guarantee is **at-least-once delivery with an idempotent effect**: every acknowledged event

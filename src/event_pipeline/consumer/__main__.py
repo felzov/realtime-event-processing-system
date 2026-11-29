@@ -1,7 +1,8 @@
 """`python -m event_pipeline.consumer` (`make consumer`): run the aggregating consumer.
 
 SIGTERM or SIGINT asks the loop to stop after the current event, or at once during a pause between
-retries of a database error; a second signal is ignored, the close timeout bounds the wait.
+retries of a database error; a second signal changes nothing (it may log once more), and the close
+timeout bounds the wait.
 Exit status:
 
 - 0: stopped on request, every applied event's offset committed, group left;
