@@ -43,10 +43,14 @@ src = ["src", "tests"]
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "N", "RUF"]
 
+[tool.ruff.lint.isort]
+# `scripts` is imported as a package from the repository root (`python -m scripts.measure`).
+known-first-party = ["scripts"]
+
 [tool.mypy]
 strict = true
 python_version = "3.12"
-files = ["src", "tests", "migrations"]
+files = ["src", "tests", "migrations", "scripts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
