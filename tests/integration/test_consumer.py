@@ -1,9 +1,10 @@
 """The consumer against real Kafka and PostgreSQL (phase 3 criteria 5 and 6, phase 5 criterion 2,
-phase 6 criteria 3 to 6).
+phase 6 criteria 3 to 6, phase 7 criteria 3 to 7, 9 and 10).
 
 Each test has its own topic, consumer group and store ids, so tests never share offsets or rows.
 """
 
+import itertools
 import logging
 import os
 import signal
@@ -21,7 +22,7 @@ import pytest
 from confluent_kafka import Consumer, KafkaError, KafkaException, Message, Producer, TopicPartition
 from confluent_kafka.admin import AdminClient
 from pydantic import SecretStr
-from sqlalchemy import Connection, Engine, event, func, select, text
+from sqlalchemy import Connection, Engine, event, func, make_url, select, text
 from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from event_pipeline.broker.config import consumer_config, producer_config
@@ -39,6 +40,7 @@ from event_pipeline.domain.windows import window_start
 from event_pipeline.services.aggregation import ApplyOutcome, apply_order_placed
 from event_pipeline.services.dead_letters import store_dead_letter
 from tests.api.helpers import make_app
+from tests.integration.fault_proxy import FaultProxy
 from tests.integration.test_ingest_api import post_event
 from tests.samples import encode, valid_event
 
@@ -832,7 +834,7 @@ def test_an_event_the_database_rejects_is_dead_lettered_and_the_next_is_applied(
     running: list[RunningConsumer],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # Until phase 6, slice 3 this overflow stopped the consumer on every restart: its partition
+    # Before phase 6, slice 3 this overflow stopped the consumer on every restart: its partition
     # was blocked. Now it is a dead letter, and the next event on the same partition counts.
     store_id = store_at_the_bigint_limit(migrated_engine)
     overflowing = event_body(store_id, amount_minor=1)
@@ -1044,6 +1046,13 @@ class ConsumerProcess:
     def alive(self) -> bool:
         return self.process.poll() is None
 
+    def kill(self) -> None:
+        """SIGKILL: no handler, no `finally`, no close(); the group still counts the member until
+        its session timeout runs out."""
+        self.process.send_signal(signal.SIGKILL)
+        self.output, _ = self.process.communicate(timeout=TIMEOUT_S)
+        assert self.process.returncode == -signal.SIGKILL, self.output
+
     def finish(self, timeout_s: float = CLOSE_TIMEOUT_S + 5) -> int:
         """Wait for the exit (killing it after `timeout_s`) and return its status."""
         try:
@@ -1054,8 +1063,10 @@ class ConsumerProcess:
             pytest.fail(f"the consumer process did not exit:\n{self.output}")
         return self.process.returncode
 
-    def wait_for(self, condition: Callable[[], bool], what: str) -> None:
-        deadline = time.monotonic() + TIMEOUT_S
+    def wait_for(
+        self, condition: Callable[[], bool], what: str, *, timeout_s: float = TIMEOUT_S
+    ) -> None:
+        deadline = time.monotonic() + timeout_s
         while not condition():
             if not self.alive() or time.monotonic() > deadline:
                 status = self.finish(timeout_s=1)
@@ -1084,7 +1095,18 @@ def group_members(settings: Settings) -> int:
 
 
 def blocked_by(engine: Engine, pid: int) -> bool:
-    query = text("SELECT count(*) FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))")
+    return blocked_pids(engine, pid) != []
+
+
+def blocked_pids(engine: Engine, pid: int) -> list[int]:
+    """The backends waiting on a lock that backend `pid` holds."""
+    query = text("SELECT pid FROM pg_stat_activity WHERE :pid = ANY(pg_blocking_pids(pid))")
+    with engine.connect() as connection:
+        return list(connection.execute(query, {"pid": pid}).scalars())
+
+
+def backend_exists(engine: Engine, pid: int) -> bool:
+    query = text("SELECT count(*) FROM pg_stat_activity WHERE pid = :pid")
     with engine.connect() as connection:
         return bool(connection.execute(query, {"pid": pid}).scalar_one())
 
@@ -1216,7 +1238,7 @@ def test_failure_ends_the_process_with_status_1_and_one_line_without_the_payload
     processes: list[ConsumerProcess],
     row_lock: Callable[[str], tuple[Connection, int]],
 ) -> None:
-    # Until phase 6, slice 3 a bigint overflow stopped the process; it is a dead letter now. A
+    # Before phase 6, slice 3 a bigint overflow stopped the process; it is a dead letter now. A
     # lock held past every attempt is a failure that still stops it.
     store_id = f"store-{uuid.uuid4().hex[:8]}"
     row_lock(store_id)
@@ -1313,3 +1335,774 @@ def test_sigterm_during_a_retry_pause_stops_at_once_with_status_1(
     assert group_members(settings) == 0
     assert store_id not in consumer.output
     assert PAYLOAD_MARKER not in consumer.output
+
+
+# --- The process killed: SIGKILL (phase 7 criteria 3 and 4) ---------------------------------------
+
+# The broker's minimum. A killed process's partitions go to its successor once this runs out:
+# 6.0 s here against 45.0 s with the default (phase 7 spike).
+KILL_SESSION_TIMEOUT_MS = "6000"
+# A process started after a kill first waits for the killed member's session to run out, so its
+# waits get that on top of the usual budget.
+KILL_TIMEOUT_S = TIMEOUT_S + int(KILL_SESSION_TIMEOUT_MS) / 1000
+KILLS = 3
+EVENTS_PER_ROUND = 200
+# How long a frozen process is given for requests it sent before the freeze to be answered, so the
+# broker's and the database's state no longer move while the test reads them. A commit answered
+# later still is caught by settled_commit() after the kill.
+SETTLE_S = 0.2
+# Two reads of a dead group's committed offset this far apart that agree: nothing is in flight.
+COMMIT_SETTLE_S = 0.5
+
+
+def applied(engine: Engine, event_ids: Sequence[uuid.UUID]) -> int:
+    """How many of `event_ids` are in processed_events: applied, each exactly once (its PK)."""
+    query = (
+        select(func.count())
+        .select_from(processed_events)
+        .where(processed_events.c.event_id.in_(event_ids))
+    )
+    with engine.connect() as connection:
+        return int(connection.execute(query).scalar_one())
+
+
+def settled_commit(settings: Settings) -> int:
+    """Partition 0's committed offset once it stopped moving: after a kill, a commit request the
+    process sent before it died may still be answered."""
+    deadline = time.monotonic() + TIMEOUT_S
+    last = committed_offsets(settings).get(0, 0)
+    while True:
+        time.sleep(COMMIT_SETTLE_S)
+        current = committed_offsets(settings).get(0, 0)
+        if current == last:
+            return current
+        if time.monotonic() > deadline:
+            pytest.fail("the committed offset kept moving after the kill")
+        last = current
+
+
+def freeze_at_crash_point_b(
+    consumer: ConsumerProcess,
+    settings: Settings,
+    engine: Engine,
+    event_ids: Sequence[uuid.UUID],
+) -> None:
+    """Leave `consumer` stopped (SIGSTOP) at crash point B: an event's transaction committed, its
+    offset not. Every event is on partition 0, so that is "more applied than committed".
+
+    The window is one offset-commit round trip per event, too short to hit with a kill at a random
+    moment (a version of this test that did so passed with deduplication switched off). So the
+    process is frozen at varying moments and the two systems compared until the state is found.
+    Probing starts once the process is applying events: frozen most of the time, it would barely
+    get through its start-up and group join.
+    """
+    before = applied(engine, event_ids)
+    consumer.wait_for(
+        lambda: applied(engine, event_ids) > before,
+        "the process to apply events",
+        timeout_s=KILL_TIMEOUT_S,
+    )
+    jitter_s = itertools.cycle([0.0, 0.003, 0.007, 0.011, 0.017])
+    deadline = time.monotonic() + TIMEOUT_S
+    while True:
+        if not consumer.alive() or time.monotonic() > deadline:
+            status = consumer.finish(timeout_s=1)
+            pytest.fail(f"crash point B not reached; process status {status}:\n{consumer.output}")
+        time.sleep(next(jitter_s))
+        consumer.process.send_signal(signal.SIGSTOP)
+        time.sleep(SETTLE_S)
+        done, committed = applied(engine, event_ids), committed_offsets(settings).get(0, 0)
+        if committed > done:
+            # Every message here is a valid, on-time event, so each committed offset needs its
+            # applied event: a kill now would lose one.
+            pytest.fail(f"offset ahead of the database: {committed} committed, {done} applied")
+        if done > committed:
+            return
+        if done == len(event_ids):
+            pytest.fail("the stream was used up before crash point B was found")
+        consumer.process.send_signal(signal.SIGCONT)
+
+
+def test_sigkill_at_crash_point_b_redelivers_and_every_aggregate_stays_exact(
+    settings: Settings,
+    migrated_engine: Engine,
+    test_database_url: SecretStr,
+    tmp_path: Path,
+    processes: list[ConsumerProcess],
+) -> None:
+    # Each round adds events, starts a process and kills it at crash point B. The event applied
+    # but not committed is redelivered to the next process, and the duplicates table keeps it from
+    # counting twice. The last process runs to the end of the topic.
+    stores = [f"store-{uuid.uuid4().hex[:8]}" for _ in range(6)]
+    expected = dict.fromkeys(stores, (0, 0))
+    event_ids: list[uuid.UUID] = []
+    producer = Producer(producer_config(settings))
+    headers: Headers = [(RECEIVED_AT_HEADER, format_received_at(RECEIVED_AT))]
+
+    for round_ in range(KILLS + 1):
+        for i in range(EVENTS_PER_ROUND):
+            store_id = stores[i % len(stores)]
+            amount = round_ * 1000 + i + 1
+            body = event_body(store_id, amount_minor=amount)
+            event_ids.append(uuid.UUID(body["event_id"]))
+            count, revenue = expected[store_id]
+            expected[store_id] = (count + 1, revenue + amount)
+            producer.produce(
+                settings.events_topic,
+                value=encode(body),
+                key=store_id.encode(),
+                headers=headers,
+                partition=0,
+            )
+        assert producer.flush(TIMEOUT_S) == 0
+
+        consumer = ConsumerProcess(
+            settings,
+            test_database_url,
+            tmp_path,
+            CONSUMER_SESSION_TIMEOUT_MS=KILL_SESSION_TIMEOUT_MS,
+        )
+        processes.append(consumer)
+        if round_ == KILLS:
+            break
+        freeze_at_crash_point_b(consumer, settings, migrated_engine, event_ids)
+        consumer.kill()
+        # Still true after the kill: the next process starts from the uncommitted offset.
+        assert applied(migrated_engine, event_ids) > settled_commit(settings)
+
+    consumer.wait_for(
+        lambda: committed_offsets(settings) == end_offsets(settings),
+        "every offset committed",
+        timeout_s=KILL_TIMEOUT_S,
+    )
+    consumer.process.send_signal(signal.SIGTERM)
+    assert consumer.finish() == 0, consumer.output
+
+    assert applied(migrated_engine, event_ids) == len(event_ids)
+    for store_id in stores:
+        count, revenue = expected[store_id]
+        assert counts(migrated_engine, store_id) == [("EUR", count, revenue)], store_id
+    assert dead_lettered(migrated_engine, settings.events_topic) == []
+    assert PAYLOAD_MARKER not in consumer.output
+
+
+def test_sigkill_inside_the_transaction_rolls_it_back_and_the_restart_applies_it_once(
+    settings: Settings,
+    migrated_engine: Engine,
+    test_database_url: SecretStr,
+    tmp_path: Path,
+    processes: list[ConsumerProcess],
+    row_lock: Callable[[str], tuple[Connection, int]],
+) -> None:
+    # The process dies with its transaction open: processed_events row inserted, the upsert waiting
+    # on the test's row lock. Nothing was committed, so nothing of it may remain.
+    store_id = f"store-{uuid.uuid4().hex[:8]}"
+    blocker, blocker_pid = row_lock(store_id)
+    body = event_body(store_id, amount_minor=4)
+    produce(settings, encode(body), key=store_id.encode())
+    first = ConsumerProcess(
+        settings,
+        test_database_url,
+        tmp_path,
+        CONSUMER_SESSION_TIMEOUT_MS=KILL_SESSION_TIMEOUT_MS,
+        # The orphan below waits on the lock until its statement timeout cancels the upsert; 30 s
+        # keeps it waiting through the test's steps on a slow machine. One attempt, so the 30 s
+        # stays within the default max.poll.interval's bound.
+        DB_STATEMENT_TIMEOUT_MS="30000",
+        DB_APPLY_ATTEMPTS="1",
+    )
+    processes.append(first)
+    first.wait_for(lambda: blocked_by(migrated_engine, blocker_pid), "the upsert to wait")
+
+    first.kill()
+    # PostgreSQL does not notice a dead client while its backend waits on a lock: the orphaned
+    # transaction keeps waiting (bounded by its statement timeout) and holds its uncommitted
+    # processed_events row meanwhile.
+    [orphan_pid] = blocked_pids(migrated_engine, blocker_pid)
+    blocker.commit()
+    # The orphan runs its upsert once the lock is gone, then finds its client gone and ends; it
+    # never received a COMMIT. Checked after it ended: before, its rows would be invisible anyway.
+    wait_for(lambda: not backend_exists(migrated_engine, orphan_pid), "the orphan to end")
+    assert applied(migrated_engine, [uuid.UUID(body["event_id"])]) == 0
+    assert counts(migrated_engine, store_id) == [("EUR", 1, 2)]  # the blocker's row only
+    assert committed_offsets(settings) == {}
+
+    second = ConsumerProcess(
+        settings, test_database_url, tmp_path, CONSUMER_SESSION_TIMEOUT_MS=KILL_SESSION_TIMEOUT_MS
+    )
+    processes.append(second)
+    second.wait_for(
+        lambda: committed_offsets(settings) == end_offsets(settings),
+        "the offset",
+        timeout_s=KILL_TIMEOUT_S,
+    )
+    second.process.send_signal(signal.SIGTERM)
+    assert second.finish() == 0, second.output
+
+    assert applied(migrated_engine, [uuid.UUID(body["event_id"])]) == 1
+    assert counts(migrated_engine, store_id) == [("EUR", 2, 6)]
+    assert dead_lettered(migrated_engine, settings.events_topic) == []
+
+
+# --- The database down during apply, through a fault proxy (phase 7 criteria 5 to 7) --------------
+
+# The simple-query message psycopg sends for COMMIT: "Q", length 11, "COMMIT\0" (checked against the
+# real driver when this test was written).
+COMMIT_MESSAGE = b"Q\x00\x00\x00\x0bCOMMIT\x00"
+# The start of the aggregate upsert's text (data/aggregates.py). psycopg sends it in a Parse message
+# each time until the statement has run often enough to be prepared (5 times), then never again: so
+# armed only on a fresh engine. A marker that does not match fails the test (`fired`), it does not
+# pass it.
+UPSERT_TEXT = b"INSERT INTO order_aggregates"
+
+
+@pytest.fixture
+def db_proxy(test_database_url: SecretStr) -> Iterator[FaultProxy]:
+    url = make_url(test_database_url.get_secret_value())
+    # No defaults: a URL without them would put the proxy in front of whatever listens on 5432.
+    assert url.host and url.port, "TEST_DATABASE_URL must name a host and a port for the proxy"
+    with FaultProxy(url.host, url.port) as proxy:
+        yield proxy
+
+
+def through(proxy: FaultProxy, database_url: SecretStr) -> SecretStr:
+    """`database_url` with the proxy in place of the server."""
+    url = make_url(database_url.get_secret_value()).set(host=proxy.host, port=proxy.port)
+    return SecretStr(url.render_as_string(hide_password=False))
+
+
+def proxied_settings(proxy: FaultProxy, database_url: SecretStr) -> Settings:
+    return Settings(_env_file=None, database_url=through(proxy, database_url))  # type: ignore[call-arg]
+
+
+def test_database_refusing_connections_stops_the_process_and_a_restart_applies_once(
+    settings: Settings,
+    migrated_engine: Engine,
+    test_database_url: SecretStr,
+    tmp_path: Path,
+    processes: list[ConsumerProcess],
+    db_proxy: FaultProxy,
+) -> None:
+    # The server goes away mid-stream: open connections die, new ones are refused. The event that
+    # arrives meanwhile is retried, then the process stops without committing its offset; once the
+    # server is back, a restart applies it. Event 1's offset stayed committed through the outage.
+    store_id = f"store-{uuid.uuid4().hex[:8]}"
+    first = event_body(store_id, amount_minor=4)
+    second = event_body(store_id, amount_minor=40)
+    produce(settings, encode(first), key=store_id.encode())
+    consumer = ConsumerProcess(settings, through(db_proxy, test_database_url), tmp_path)
+    processes.append(consumer)
+    consumer.wait_for(lambda: committed_offsets(settings) == end_offsets(settings), "event 1")
+    before_outage = committed_offsets(settings)
+
+    db_proxy.refuse()
+    db_proxy.cut()
+    produce(settings, encode(second), key=store_id.encode())
+    status = consumer.finish()
+
+    assert status == 1, consumer.output
+    errors = [line for line in consumer.output.splitlines() if " ERROR " in line]
+    assert len(errors) == 1, consumer.output
+    assert "OperationalError" in errors[0]
+    assert errors[0].endswith("; apply failed 3 of 3 attempts"), consumer.output
+    assert committed_offsets(settings) == before_outage
+    assert counts(migrated_engine, store_id) == [("EUR", 1, 4)]
+    assert store_id not in consumer.output
+    assert PAYLOAD_MARKER not in consumer.output
+
+    db_proxy.forward()
+    restarted = ConsumerProcess(settings, through(db_proxy, test_database_url), tmp_path)
+    processes.append(restarted)
+    restarted.wait_for(lambda: committed_offsets(settings) == end_offsets(settings), "event 2")
+    restarted.process.send_signal(signal.SIGTERM)
+    assert restarted.finish() == 0, restarted.output
+
+    assert counts(migrated_engine, store_id) == [("EUR", 2, 44)]
+    ids = [uuid.UUID(first["event_id"]), uuid.UUID(second["event_id"])]
+    assert applied(migrated_engine, ids) == 2
+    assert dead_lettered(migrated_engine, settings.events_topic) == []
+
+
+def test_connection_cut_inside_the_transaction_rolls_back_and_the_retry_applies_once(
+    settings: Settings,
+    migrated_engine: Engine,
+    test_database_url: SecretStr,
+    running: list[RunningConsumer],
+    db_proxy: FaultProxy,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The connection dies after the processed_events insert, before the upsert reaches the server.
+    # The server rolls the insert back; had it kept it, the retry would see a duplicate and the
+    # event would never be counted.
+    store_id = f"store-{uuid.uuid4().hex[:8]}"
+    body = event_body(store_id, amount_minor=4)
+    produce(settings, encode(body), key=store_id.encode())
+    fired = db_proxy.cut_on(UPSERT_TEXT, forward=False)
+    engine = make_engine(proxied_settings(db_proxy, test_database_url))
+    try:
+        with caplog.at_level(logging.WARNING, logger="event_pipeline.consumer.loop"):
+            consumer = RunningConsumer(settings, engine)
+            running.append(consumer)
+            wait_for(
+                lambda: committed_offsets(settings) == end_offsets(settings),
+                "the offset",
+                watching=[consumer],
+            )
+    finally:
+        engine.dispose()
+
+    assert fired.is_set()
+    assert consumer.outcomes == [ApplyOutcome.APPLIED]
+    assert counts(migrated_engine, store_id) == [("EUR", 1, 4)]
+    assert applied(migrated_engine, [uuid.UUID(body["event_id"])]) == 1
+    [warning] = retry_warnings(caplog)
+    assert "(attempt 1 of 3): OperationalError" in warning
+    assert dead_lettered(migrated_engine, settings.events_topic) == []
+    assert PAYLOAD_MARKER not in caplog.text
+
+
+def test_lost_commit_answer_is_retried_as_a_duplicate_and_counted_once(
+    settings: Settings,
+    migrated_engine: Engine,
+    test_database_url: SecretStr,
+    running: list[RunningConsumer],
+    db_proxy: FaultProxy,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # COMMIT reaches the server and commits; the answer is lost, so the client cannot know. The
+    # retry finds the event in processed_events (written in the same transaction) and changes
+    # nothing: the ambiguity costs a duplicate, never a double count.
+    store_id = f"store-{uuid.uuid4().hex[:8]}"
+    body = event_body(store_id, amount_minor=4)
+    produce(settings, encode(body), key=store_id.encode())
+    fired = db_proxy.cut_on(COMMIT_MESSAGE, forward=True)
+    engine = make_engine(proxied_settings(db_proxy, test_database_url))
+    try:
+        with caplog.at_level(logging.WARNING, logger="event_pipeline.consumer.loop"):
+            consumer = RunningConsumer(settings, engine)
+            running.append(consumer)
+            wait_for(
+                lambda: committed_offsets(settings) == end_offsets(settings),
+                "the offset",
+                watching=[consumer],
+            )
+    finally:
+        engine.dispose()
+
+    assert fired.is_set()
+    # The first attempt raised (no outcome); the second found the committed first one.
+    assert consumer.outcomes == [ApplyOutcome.DUPLICATE]
+    assert counts(migrated_engine, store_id) == [("EUR", 1, 4)]
+    assert applied(migrated_engine, [uuid.UUID(body["event_id"])]) == 1
+    [warning] = retry_warnings(caplog)
+    assert "(attempt 1 of 3): OperationalError" in warning
+    assert dead_lettered(migrated_engine, settings.events_topic) == []
+    assert PAYLOAD_MARKER not in caplog.text
+
+
+def test_a_pooled_connection_dead_since_its_last_use_is_replaced_without_a_retry(
+    settings: Settings,
+    migrated_engine: Engine,
+    test_database_url: SecretStr,
+    running: list[RunningConsumer],
+    db_proxy: FaultProxy,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The server restarted between two events: the pooled connection is dead, new ones work. The
+    # pool's pre-ping (data/engine.py) finds that out on checkout and opens a new one, so the event
+    # neither fails an attempt nor logs a retry.
+    store_id = f"store-{uuid.uuid4().hex[:8]}"
+    engine = make_engine(proxied_settings(db_proxy, test_database_url))
+    try:
+        with caplog.at_level(logging.WARNING, logger="event_pipeline.consumer.loop"):
+            consumer = RunningConsumer(settings, engine)
+            running.append(consumer)
+            produce(settings, encode(event_body(store_id, amount_minor=4)), key=store_id.encode())
+            wait_for(
+                lambda: committed_offsets(settings) == end_offsets(settings),
+                "event 1",
+                watching=[consumer],
+            )
+            assert db_proxy.open_connections == 1
+
+            db_proxy.cut()
+            produce(settings, encode(event_body(store_id, amount_minor=40)), key=store_id.encode())
+            wait_for(
+                lambda: committed_offsets(settings) == end_offsets(settings),
+                "event 2",
+                watching=[consumer],
+            )
+    finally:
+        engine.dispose()
+
+    assert consumer.outcomes == [ApplyOutcome.APPLIED, ApplyOutcome.APPLIED]
+    assert retry_warnings(caplog) == []
+    assert counts(migrated_engine, store_id) == [("EUR", 2, 44)]
+
+
+# --- The broker down, through the FAULTABLE listener (phase 7 criteria 9 and 10) ------------------
+
+# compose.yaml's FAULTABLE listener: the broker listens on 9094 and advertises 19094, where the
+# proxy runs, so a client bootstrapped at 19094 keeps talking to the proxy after its first request.
+FAULTABLE_UPSTREAM = ("127.0.0.1", 9094)
+# A fixed port, so two integration runs on one machine at the same time collide here.
+FAULTABLE_ADVERTISED_PORT = 19094
+# librdkafka gives up a message the hung broker never acknowledges after the delivery timeout
+# plus about 1 s (6.0 s for 5 s in the phase 7 spike); a margin above that, a little below it.
+HUNG_PUBLISH_MARGIN_S = 2.5
+HUNG_PUBLISH_EARLY_S = 0.5
+
+
+@pytest.fixture
+def broker_proxy() -> Iterator[FaultProxy]:
+    with FaultProxy(*FAULTABLE_UPSTREAM, port=FAULTABLE_ADVERTISED_PORT) as proxy:
+        yield proxy
+
+
+def via_proxy(settings: Settings, **overrides: Any) -> Settings:
+    """`settings` with the broker reached through the fault proxy."""
+    return settings.model_copy(
+        update={"kafka_bootstrap_servers": f"127.0.0.1:{FAULTABLE_ADVERTISED_PORT}", **overrides}
+    )
+
+
+def recent_event(store_id: str, *, amount_minor: int) -> dict[str, Any]:
+    """An event the API accepts and the consumer counts: the API stamps received_at with the
+    current time, so occurred_at must be recent (ADR 0005)."""
+    occurred = window_start(datetime.now(UTC)) - timedelta(minutes=1) + timedelta(seconds=15)
+    return event_body(store_id, amount_minor=amount_minor, occurred_at=rfc3339(occurred))
+
+
+def consume_everything(
+    settings: Settings, engine: Engine, running: list[RunningConsumer]
+) -> list[ApplyOutcome]:
+    """Run the consumer, straight to the broker, until every offset is committed."""
+    consumer = RunningConsumer(settings, engine)
+    running.append(consumer)
+    wait_for(
+        lambda: committed_offsets(settings) == end_offsets(settings),
+        "every offset committed",
+        watching=[consumer],
+    )
+    consumer.stop()
+    return consumer.outcomes
+
+
+def test_a_hung_broker_answers_503_in_bounded_time_and_the_retry_counts_once(
+    settings: Settings,
+    migrated_engine: Engine,
+    broker_proxy: FaultProxy,
+    running: list[RunningConsumer],
+) -> None:
+    # The broker stops answering after the API connected. The API never reports what it did not
+    # observe: 503 once librdkafka gives the message up. The client retries with the same
+    # event_id once the broker is back.
+    store_id = f"store-{uuid.uuid4().hex[:8]}"
+    before = recent_event(store_id, amount_minor=4)
+    during = recent_event(store_id, amount_minor=40)
+    publisher = EventPublisher.from_settings(via_proxy(settings))
+    try:
+        app = make_app(publisher, engine=migrated_engine)
+        assert post_event(app, encode(before)).status_code == 202
+        assert broker_proxy.open_connections > 0  # the traffic does go through the proxy
+
+        broker_proxy.hang()
+        started = time.monotonic()
+        response = post_event(app, encode(during))
+        elapsed = time.monotonic() - started
+
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "broker_unavailable"
+        # librdkafka's delivery timeout, not an earlier refusal of another kind.
+        delivery_timeout_s = settings.kafka_delivery_timeout_ms / 1000
+        assert delivery_timeout_s - HUNG_PUBLISH_EARLY_S <= elapsed
+        assert elapsed < delivery_timeout_s + HUNG_PUBLISH_MARGIN_S
+
+        broker_proxy.forward()
+        assert post_event(app, encode(during)).status_code == 202
+    finally:
+        publisher.close(CLOSE_TIMEOUT_S)
+
+    outcomes = consume_everything(settings, migrated_engine, running)
+
+    assert counts(migrated_engine, store_id) == [("EUR", 2, 44)]
+    # A 503 means "not confirmed", not "not written" (ADR 0003): the held request may still have
+    # reached the broker after forward(), as a second copy the duplicates table absorbs.
+    copies = sum(end_offsets(settings).values())
+    assert copies in (2, 3)
+    assert len(outcomes) == copies
+    assert outcomes.count(ApplyOutcome.APPLIED) == 2
+    assert outcomes.count(ApplyOutcome.DUPLICATE) == copies - 2
+
+
+def test_a_lost_produce_acknowledgement_is_retried_by_the_producer_and_written_once(
+    settings: Settings,
+    migrated_engine: Engine,
+    broker_proxy: FaultProxy,
+    running: list[RunningConsumer],
+) -> None:
+    # The broker writes the message, its answer is lost and the connection dies. The idempotent
+    # producer sends it again on a new connection and the broker drops the resend by its sequence
+    # number (phase 7 spike): the API answers 202, one copy on the topic, nothing for the client
+    # to retry.
+    store_id = f"store-{uuid.uuid4().hex[:8]}"
+    fired = broker_proxy.cut_on(PAYLOAD_MARKER.encode(), forward=True)
+    publisher = EventPublisher.from_settings(via_proxy(settings))
+    try:
+        app = make_app(publisher, engine=migrated_engine)
+        response = post_event(app, encode(recent_event(store_id, amount_minor=4)))
+    finally:
+        publisher.close(CLOSE_TIMEOUT_S)
+
+    assert fired.is_set()
+    assert response.status_code == 202
+    assert sum(end_offsets(settings).values()) == 1
+    assert consume_everything(settings, migrated_engine, running) == [ApplyOutcome.APPLIED]
+    assert counts(migrated_engine, store_id) == [("EUR", 1, 4)]
+
+
+def test_a_produce_request_cut_before_the_broker_sees_it_is_sent_again_and_written_once(
+    settings: Settings,
+    migrated_engine: Engine,
+    broker_proxy: FaultProxy,
+    running: list[RunningConsumer],
+) -> None:
+    # The connection dies with the request on its way: the broker never got it. librdkafka
+    # reconnects and sends it again (1.5 s in the phase 7 spike), within the delivery timeout.
+    store_id = f"store-{uuid.uuid4().hex[:8]}"
+    fired = broker_proxy.cut_on(PAYLOAD_MARKER.encode(), forward=False)
+    publisher = EventPublisher.from_settings(via_proxy(settings))
+    try:
+        app = make_app(publisher, engine=migrated_engine)
+        response = post_event(app, encode(recent_event(store_id, amount_minor=4)))
+    finally:
+        publisher.close(CLOSE_TIMEOUT_S)
+
+    assert fired.is_set()
+    assert response.status_code == 202
+    assert sum(end_offsets(settings).values()) == 1
+    assert consume_everything(settings, migrated_engine, running) == [ApplyOutcome.APPLIED]
+    assert counts(migrated_engine, store_id) == [("EUR", 1, 4)]
+
+
+class CommitThroughAFault:
+    """The consumer, with a broker fault injected right before each of its first commits: the
+    event's transaction has committed, its offset not yet (crash point B's window)."""
+
+    def __init__(self, consumer: Consumer, fault: Callable[[], None], times: int) -> None:
+        self.consumer = consumer
+        self.fault = fault
+        self.left = times
+        self.injected = threading.Event()
+
+    def commit(self, **kwargs: Any) -> Any:
+        if self.left > 0:
+            self.left -= 1
+            self.fault()
+            self.injected.set()
+        return self.consumer.commit(**kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.consumer, name)
+
+
+def test_a_broker_connection_cut_before_each_commit_loses_and_repeats_nothing(
+    settings: Settings,
+    migrated_engine: Engine,
+    broker_proxy: FaultProxy,
+    running: list[RunningConsumer],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # librdkafka reconnects and the commit goes through on the new connection (0.06 s in the
+    # phase 7 spike): no warning, no redelivery.
+    store_id = f"store-{uuid.uuid4().hex[:8]}"
+    produce(
+        settings,
+        *(encode(event_body(store_id, amount_minor=n)) for n in (1, 2, 3)),
+        key=store_id.encode(),
+    )
+    wrapped: list[CommitThroughAFault] = []
+    open_at_cut: list[int] = []
+
+    def cut() -> None:
+        open_at_cut.append(broker_proxy.open_connections)
+        broker_proxy.cut()
+
+    def wrap(consumer: Consumer) -> CommitThroughAFault:
+        wrapped.append(CommitThroughAFault(consumer, cut, times=3))
+        return wrapped[0]
+
+    with caplog.at_level(logging.WARNING, logger="event_pipeline.consumer.loop"):
+        consumer = RunningConsumer(via_proxy(settings), migrated_engine, wrap=wrap)
+        running.append(consumer)
+        wait_for(
+            lambda: committed_offsets(settings) == end_offsets(settings),
+            "every offset committed",
+            watching=[consumer],
+        )
+
+    # Every planned cut happened, and each closed the consumer's connections: the traffic does go
+    # through the proxy.
+    assert len(open_at_cut) == 3
+    assert all(n > 0 for n in open_at_cut), open_at_cut
+    assert consumer.outcomes == [ApplyOutcome.APPLIED] * 3
+    assert counts(migrated_engine, store_id) == [("EUR", 3, 6)]
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def test_a_commit_blocked_by_a_hung_broker_redelivers_the_event_as_a_duplicate(
+    settings: Settings,
+    migrated_engine: Engine,
+    broker_proxy: FaultProxy,
+    running: list[RunningConsumer],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The synchronous commit waits as long as the broker hangs: it has no bound of its own (60 s
+    # and more in the phase 7 spike; ADR 0004 limitation). The session runs out meanwhile, so
+    # once the broker answers the commit is refused (UNKNOWN_MEMBER_ID, phase 5's allow-list: a
+    # warning, not a stop), the consumer rejoins and gets the event again, as a duplicate.
+    store_id = f"store-{uuid.uuid4().hex[:8]}"
+    produce(settings, encode(event_body(store_id, amount_minor=4)), key=store_id.encode())
+    wrapped: list[CommitThroughAFault] = []
+
+    def wrap(consumer: Consumer) -> CommitThroughAFault:
+        wrapped.append(CommitThroughAFault(consumer, broker_proxy.hang, times=1))
+        return wrapped[0]
+
+    with caplog.at_level(logging.WARNING, logger="event_pipeline.consumer.loop"):
+        consumer = RunningConsumer(
+            via_proxy(settings, consumer_session_timeout_ms=int(KILL_SESSION_TIMEOUT_MS)),
+            migrated_engine,
+            wrap=wrap,
+        )
+        running.append(consumer)
+        wait_for(lambda: bool(wrapped) and wrapped[0].injected.is_set(), "the hung commit")
+        # The session runs out (6 s): the broker drops the member before it answers again.
+        wait_for(lambda: group_members(settings) == 0, "the member's session expired")
+        assert committed_offsets(settings) == {}
+        broker_proxy.forward()
+        wait_for(
+            lambda: committed_offsets(settings) == end_offsets(settings),
+            "every offset committed",
+            watching=[consumer],
+        )
+
+    assert consumer.outcomes == [ApplyOutcome.APPLIED, ApplyOutcome.DUPLICATE]
+    assert counts(migrated_engine, store_id) == [("EUR", 1, 4)]
+    # Both sides of the expired session, in either order: the rebalance callback
+    # (consumer/__main__.py) and the refused commit.
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 2, warnings
+    assert sum(w.startswith(f"partitions lost: {settings.events_topic}") for w in warnings) == 1
+    [not_committed] = [w for w in warnings if w.startswith("offset not committed at partition")]
+    assert "UNKNOWN_MEMBER_ID" in not_committed
+    assert PAYLOAD_MARKER not in caplog.text
+
+
+def test_a_broker_refusing_connections_past_the_session_stops_the_consumer_without_a_commit(
+    settings: Settings,
+    migrated_engine: Engine,
+    broker_proxy: FaultProxy,
+    running: list[RunningConsumer],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Unlike a hang, a refusal makes librdkafka lose the group coordinator once the session runs
+    # out: the waiting commit fails with _WAIT_COORD, which is not a membership change, so the
+    # loop stops (ADR 0004, decision 6; phase 7 spike). With a session longer than the outage
+    # the commit waits and goes through instead (12 s refused against 45 s, in the spike). The
+    # restart, broker back, finds the offset uncommitted and the event recorded.
+    # The fault holds the commit until the broker has dropped the member: librdkafka must have
+    # seen the coordinator go before the commit reaches it, or the commit is sent as a request,
+    # cut in flight and retried without a deadline (the next test; CI run 46270658145).
+    store_id = f"store-{uuid.uuid4().hex[:8]}"
+    produce(settings, encode(event_body(store_id, amount_minor=4)), key=store_id.encode())
+
+    def refuse() -> None:
+        broker_proxy.refuse()
+        broker_proxy.cut()
+        wait_for(lambda: group_members(settings) == 0, "the member's session expired")
+
+    wrapped: list[CommitThroughAFault] = []
+
+    def wrap(consumer: Consumer) -> CommitThroughAFault:
+        wrapped.append(CommitThroughAFault(consumer, refuse, times=1))
+        return wrapped[0]
+
+    with caplog.at_level(logging.WARNING):
+        consumer = RunningConsumer(
+            via_proxy(settings, consumer_session_timeout_ms=int(KILL_SESSION_TIMEOUT_MS)),
+            migrated_engine,
+            wrap=wrap,
+        )
+        running.append(consumer)
+        wait_for(lambda: consumer.error is not None, "the consumer stopped")
+        broker_proxy.forward()
+        consumer.stop()
+
+    assert wrapped[0].injected.is_set()
+    assert consumer.outcomes == [ApplyOutcome.APPLIED]
+    assert committed_offsets(settings) == {}
+    [stop_line] = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert stop_line.startswith("consumer stopping: KafkaException _WAIT_COORD")
+    assert PAYLOAD_MARKER not in caplog.text
+
+    assert consume_everything(settings, migrated_engine, running) == [ApplyOutcome.DUPLICATE]
+    assert counts(migrated_engine, store_id) == [("EUR", 1, 4)]
+
+
+def test_a_commit_cut_in_flight_by_a_refusing_broker_waits_for_the_broker(
+    settings: Settings,
+    migrated_engine: Engine,
+    broker_proxy: FaultProxy,
+    running: list[RunningConsumer],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A commit already sent when the broker starts refusing is not the one above: cut in flight,
+    # librdkafka retries the request (_IN_PROGRESS) and times it out every socket.timeout.ms
+    # (60 s), with no session deadline, so it waits as long as the refusal lasts, as under a
+    # hang. The phase 7 CI run 46270658145 took this path by chance in the test above.
+    store_id = f"store-{uuid.uuid4().hex[:8]}"
+    session_s = int(KILL_SESSION_TIMEOUT_MS) / 1000
+    # The group has a committed offset first, as a group that ran before does.
+    produce(settings, encode(event_body(store_id, amount_minor=1)), key=store_id.encode())
+    assert consume_everything(settings, migrated_engine, running) == [ApplyOutcome.APPLIED]
+    produce(settings, encode(event_body(store_id, amount_minor=2)), key=store_id.encode())
+    before = committed_offsets(settings)
+    wrapped: list[CommitThroughAFault] = []
+
+    def wrap(consumer: Consumer) -> CommitThroughAFault:
+        # Hung, the connection stays up: the commit goes out on it as a request.
+        wrapped.append(CommitThroughAFault(consumer, broker_proxy.hang, times=1))
+        return wrapped[0]
+
+    with caplog.at_level(logging.WARNING):
+        consumer = RunningConsumer(
+            via_proxy(settings, consumer_session_timeout_ms=int(KILL_SESSION_TIMEOUT_MS)),
+            migrated_engine,
+            wrap=wrap,
+        )
+        running.append(consumer)
+        wait_for(lambda: bool(wrapped) and wrapped[0].injected.is_set(), "the hung commit")
+        wait_for(lambda: group_members(settings) == 0, "the member's session expired")
+        broker_proxy.refuse()
+        broker_proxy.cut()
+        # A deferred commit would fail with _WAIT_COORD one session after the cut; this one is
+        # still waiting after two. Only waiting can show that nothing happens.
+        time.sleep(2 * session_s)
+        assert consumer.error is None
+        assert consumer.thread.is_alive()
+        assert committed_offsets(settings) == before
+        broker_proxy.forward()
+        wait_for(
+            lambda: committed_offsets(settings) == end_offsets(settings),
+            "every offset committed",
+            watching=[consumer],
+        )
+
+    assert consumer.outcomes == [ApplyOutcome.APPLIED, ApplyOutcome.DUPLICATE]
+    assert counts(migrated_engine, store_id) == [("EUR", 2, 3)]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    [not_committed] = [w for w in warnings if w.startswith("offset not committed at partition")]
+    assert "UNKNOWN_MEMBER_ID" in not_committed, warnings
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert PAYLOAD_MARKER not in caplog.text
