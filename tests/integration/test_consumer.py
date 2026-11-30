@@ -2011,12 +2011,16 @@ def test_a_broker_refusing_connections_past_the_session_stops_the_consumer_witho
     # loop stops (ADR 0004, decision 6; phase 7 spike). With a session longer than the outage
     # the commit waits and goes through instead (12 s refused against 45 s, in the spike). The
     # restart, broker back, finds the offset uncommitted and the event recorded.
+    # The fault holds the commit until the broker has dropped the member: librdkafka must have
+    # seen the coordinator go before the commit reaches it, or the commit is sent as a request,
+    # cut in flight and retried without a deadline (the next test; CI run 46270658145).
     store_id = f"store-{uuid.uuid4().hex[:8]}"
     produce(settings, encode(event_body(store_id, amount_minor=4)), key=store_id.encode())
 
     def refuse() -> None:
         broker_proxy.refuse()
         broker_proxy.cut()
+        wait_for(lambda: group_members(settings) == 0, "the member's session expired")
 
     wrapped: list[CommitThroughAFault] = []
 
@@ -2044,3 +2048,61 @@ def test_a_broker_refusing_connections_past_the_session_stops_the_consumer_witho
 
     assert consume_everything(settings, migrated_engine, running) == [ApplyOutcome.DUPLICATE]
     assert counts(migrated_engine, store_id) == [("EUR", 1, 4)]
+
+
+def test_a_commit_cut_in_flight_by_a_refusing_broker_waits_for_the_broker(
+    settings: Settings,
+    migrated_engine: Engine,
+    broker_proxy: FaultProxy,
+    running: list[RunningConsumer],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A commit already sent when the broker starts refusing is not the one above: cut in flight,
+    # librdkafka retries the request (_IN_PROGRESS) and times it out every socket.timeout.ms
+    # (60 s), with no session deadline, so it waits as long as the refusal lasts, as under a
+    # hang. The phase 7 CI run 46270658145 took this path by chance in the test above.
+    store_id = f"store-{uuid.uuid4().hex[:8]}"
+    session_s = int(KILL_SESSION_TIMEOUT_MS) / 1000
+    # The group has a committed offset first, as a group that ran before does.
+    produce(settings, encode(event_body(store_id, amount_minor=1)), key=store_id.encode())
+    assert consume_everything(settings, migrated_engine, running) == [ApplyOutcome.APPLIED]
+    produce(settings, encode(event_body(store_id, amount_minor=2)), key=store_id.encode())
+    before = committed_offsets(settings)
+    wrapped: list[CommitThroughAFault] = []
+
+    def wrap(consumer: Consumer) -> CommitThroughAFault:
+        # Hung, the connection stays up: the commit goes out on it as a request.
+        wrapped.append(CommitThroughAFault(consumer, broker_proxy.hang, times=1))
+        return wrapped[0]
+
+    with caplog.at_level(logging.WARNING):
+        consumer = RunningConsumer(
+            via_proxy(settings, consumer_session_timeout_ms=int(KILL_SESSION_TIMEOUT_MS)),
+            migrated_engine,
+            wrap=wrap,
+        )
+        running.append(consumer)
+        wait_for(lambda: bool(wrapped) and wrapped[0].injected.is_set(), "the hung commit")
+        wait_for(lambda: group_members(settings) == 0, "the member's session expired")
+        broker_proxy.refuse()
+        broker_proxy.cut()
+        # A deferred commit would fail with _WAIT_COORD one session after the cut; this one is
+        # still waiting after two. Only waiting can show that nothing happens.
+        time.sleep(2 * session_s)
+        assert consumer.error is None
+        assert consumer.thread.is_alive()
+        assert committed_offsets(settings) == before
+        broker_proxy.forward()
+        wait_for(
+            lambda: committed_offsets(settings) == end_offsets(settings),
+            "every offset committed",
+            watching=[consumer],
+        )
+
+    assert consumer.outcomes == [ApplyOutcome.APPLIED, ApplyOutcome.DUPLICATE]
+    assert counts(migrated_engine, store_id) == [("EUR", 2, 3)]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    [not_committed] = [w for w in warnings if w.startswith("offset not committed at partition")]
+    assert "UNKNOWN_MEMBER_ID" in not_committed, warnings
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert PAYLOAD_MARKER not in caplog.text
