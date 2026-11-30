@@ -184,21 +184,32 @@ PostgreSQL and Kafka. No decision changes; what they showed:
   `processed_events` (decision 2) and changes nothing.
 - *The broker during the offset commit (decision 3)*, three cases, all tested:
   - The connection cut before the commit is sent: librdkafka reconnects and the commit succeeds.
-    A cut while the commit is in flight is not tested: the commit shares its connection with the
-    fetches, so the proxy cannot aim at it.
+    A cut while the commit is in flight, with the broker still accepting connections, is not
+    tested: the commit shares its connection with the fetches, so the proxy cannot aim at it
+    (only through a hang, below).
   - The broker stops answering: the synchronous commit blocks for as long as it hangs, with no
     bound of its own (60 s and more, measured). The session runs out meanwhile, so when the broker
     answers the commit is refused with `UNKNOWN_MEMBER_ID`, logged as decision 10 says, and the
     event is redelivered as a duplicate.
-  - The broker refuses connections (a broker restart): the commit waits. If the broker is back
-    within the session, it succeeds (12 s refused against 45 s, measured). If not, librdkafka
-    loses the group coordinator and the commit fails with `_WAIT_COORD`. That is not a membership
-    change, so decision 6 applies: the consumer stops without committing, and its restart counts
-    the event as a duplicate.
+  - The broker refuses connections (a broker restart). What follows depends on whether librdkafka
+    has seen the coordinator connection close before the commit reaches it:
+    - Seen first (usually: a closed connection is noticed within milliseconds): librdkafka holds
+      the commit until the coordinator is back, for at most `session.timeout.ms`. Back within
+      it, the commit succeeds (12 s refused against 45 s, measured). If not, the commit fails
+      with `_WAIT_COORD`. That is not a membership change, so decision 6 applies: the consumer
+      stops without committing, and its restart counts the event as a duplicate.
+    - The commit already sent: the cut hits it in flight, and librdkafka retries the request
+      with no session deadline, timing it out every `socket.timeout.ms` (60 s) for as long as
+      the refusal lasts (over 5 minutes, observed), as under a hang. When the broker is back the
+      commit is refused with `UNKNOWN_MEMBER_ID` and the event is redelivered as a duplicate.
+      The first CI run of the `_WAIT_COORD` test met this order by chance; that test now holds
+      the commit until the broker has dropped the member, and a test of its own sends the
+      commit into a hang and starts refusing after the session expired.
 
-  The guarantee holds in every case; the consumer makes no progress while the broker is away, and
-  a refusal longer than `CONSUMER_SESSION_TIMEOUT_MS` while a commit is waiting stops it. An outage
-  while the consumer is idle in `poll()`, with no commit waiting, is not tested.
+  The guarantee holds in every case; the consumer makes no progress while the broker is away. A
+  refusal longer than `CONSUMER_SESSION_TIMEOUT_MS` stops it if librdkafka saw the refusal before
+  the commit was sent; a commit already in flight waits for the broker instead. An outage while
+  the consumer is idle in `poll()`, with no commit waiting, is not tested.
 
 ## Consequences
 

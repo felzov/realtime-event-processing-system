@@ -203,10 +203,12 @@ What to do per reason (`detail` says more, without values):
   commit waits as long as the broker hangs. The session expires meanwhile; when the broker answers,
   the commit is refused, logged as a WARNING, and the event is redelivered as a duplicate (ADR 0004,
   phase 7 update). Nothing is lost or counted twice, but nothing progresses either. A broker that
-  refuses connections (a restart) while an offset commit is waiting, for longer than
-  `CONSUMER_SESSION_TIMEOUT_MS`, stops the consumer (status `1`, offset not committed:
-  `_WAIT_COORD`), so it needs a supervisor to restart it; a shorter refusal is waited out. A
-  refusal while the consumer is idle in `poll()` is not tested.
+  refuses connections (a restart) for longer than `CONSUMER_SESSION_TIMEOUT_MS` while an offset
+  commit is waiting stops the consumer (status `1`, offset not committed: `_WAIT_COORD`), so it
+  needs a supervisor to restart it; a shorter refusal is waited out. That holds when librdkafka
+  noticed the refusal before sending the commit, the usual order. A commit already in flight
+  waits for the broker instead, as under a hang, with no bound while the refusal lasts. A refusal
+  while the consumer is idle in `poll()` is not tested.
 - A killed consumer (SIGKILL, a crash, a lost machine) keeps its partitions until
   `CONSUMER_SESSION_TIMEOUT_MS` runs out: 45 s by default, measured. Lowering it moves them sooner,
   but evicts a consumer that misses heartbeats that long while alive, and at 6000 librdkafka's

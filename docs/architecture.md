@@ -116,7 +116,8 @@ sequenceDiagram
 | After a dead letter's `COMMIT`, before the offset commit | The dead letter is stored. The offset is not committed. | Kafka redelivers the message. | It is classified the same way, and its dead letter conflicts on the position (topic, partition, offset), so it is stored once. |
 | The answer to `COMMIT` lost (connection dropped) | The effect may or may not be in PostgreSQL; the consumer cannot tell. | Nothing restarts: the apply is retried in place (ADR 0006). | If it committed, the retry's `processed_events` insert conflicts: a duplicate. Tested with the answer dropped after a real commit. |
 | The broker stops answering during the offset commit | The effect is in PostgreSQL; the commit waits as long as the broker hangs. | The session expires; the late answer refuses the commit (`UNKNOWN_MEMBER_ID`, a WARNING), and the event is redelivered. | As for B: a duplicate. |
-| The broker refuses connections during the offset commit, past the session | The effect is in PostgreSQL; the commit fails with `_WAIT_COORD` and the consumer stops (status 1). | The restart reads the event again. | As for B: a duplicate. |
+| The broker refuses connections before the offset commit is sent, past the session | The effect is in PostgreSQL; the commit fails with `_WAIT_COORD` and the consumer stops (status 1). | The restart reads the event again. | As for B: a duplicate. |
+| The broker refuses connections with the offset commit in flight | The effect is in PostgreSQL; the commit is retried, with no bound, while the refusal lasts. | Once the broker is back, as for a broker that stops answering: `UNKNOWN_MEMBER_ID`, a WARNING, and the event is redelivered. | As for B: a duplicate. |
 
 A killed process (SIGKILL) is one of A, B or C, wherever it lands; its partitions move to another
 consumer, or to its restart, once `CONSUMER_SESSION_TIMEOUT_MS` runs out (45 s by default). A
