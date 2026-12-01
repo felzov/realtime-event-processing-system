@@ -125,6 +125,11 @@ so the `_NO_OFFSET` case in the consequences below does not arise. KIP-848 was s
   would silently send keys to different partitions. Phase 2 builds the producer configuration in
   one function and tests that it contains this setting.
 
+**Update 2026-12-01 (phase 8, slice 2):** one synchronous consumer applied about 276 events per
+second (median of three runs) on one laptop with everything co-located, from a backlog over 6
+partitions. More consumers were not measured. Method, caveats and the full report:
+[measurements](../measurements.md).
+
 ### What the spike did not check
 
 - A broker restart or a lost broker (only an unresponsive one); several brokers and replication.

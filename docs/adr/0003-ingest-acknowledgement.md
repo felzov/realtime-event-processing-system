@@ -119,6 +119,14 @@ recovers, and the client's retry then makes a second copy that the consumer dedu
 - The topic carries the client's bytes, so anything the client put in valid fields (for example a
   free-text `order_id`) is stored as sent. Validation (ADR 0001) bounds what those fields can be.
 
+**Update 2026-12-01 (phase 8, slice 2):** `POST /events` to `202` took 7.9 ms at the median and 10.1
+ms for the slowest request (medians of three runs of 500 sequential requests), with one broker,
+replication factor 1, on one laptop. This qualifies the consequence above that the latency is "not a
+batching timer": that holds against `AIOProducer`'s ~2 s, but librdkafka holds a lone message for up
+to `linger.ms` too, waiting for others to join it. The default 5 ms is probably a large part of the
+7.9 ms; that was not isolated, and no setting was tuned. Method, caveats and the full report:
+[measurements](../measurements.md).
+
 ### Limitations
 
 - A **fatal** producer error (possible with idempotence, for example after an unrecoverable
