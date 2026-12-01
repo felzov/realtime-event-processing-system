@@ -41,8 +41,16 @@ def test_watchdog_exits_even_when_logging_is_blocked(monkeypatch: pytest.MonkeyP
         assert not expire.is_alive(), "the watchdog waited for the logging lock"
         assert exits == [EXIT_CLOSE_TIMEOUT]
     finally:
+        # The watchdog's report thread is blocked on that lock and logs once it is released. Left
+        # running, its record could reach the next test's caplog (seen once in a full run). Found
+        # before the release: once released it may finish before it could be found.
+        reports = [t for t in threading.enumerate() if t.name.endswith("(_report)")]
         handler.release()
+        for report in reports:
+            report.join(5)
         consumer_main.logger.removeHandler(handler)
+    assert reports, "the report thread was not found to wait for"
+    assert not any(report.is_alive() for report in reports)
 
 
 def test_non_fatal_client_error_is_a_warning(caplog: pytest.LogCaptureFixture) -> None:
