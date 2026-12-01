@@ -14,12 +14,14 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from confluent_kafka import Producer
 from confluent_kafka.admin import AdminClient
 from pydantic import SecretStr
-from sqlalchemy import Engine, select, update
+from sqlalchemy import Engine, false, select, update
+from sqlalchemy.exc import DBAPIError
 
 from event_pipeline.broker.config import producer_config
 from event_pipeline.broker.publisher import RECEIVED_AT_HEADER, Delivered, format_received_at
@@ -452,3 +454,26 @@ def test_a_replay_the_broker_does_not_confirm_exits_with_status_1(
     )
     assert "running the same replay again is safe" in finished.err
     assert PAYLOAD_MARKER not in finished.shown
+
+
+def test_the_read_for_a_replay_is_a_read_only_transaction(
+    migrated_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The replay only reads; a bug that wrote through its connection must be refused by
+    # PostgreSQL, not left to the code. The UPDATE matches no row, so nothing changes either way.
+    from event_pipeline.services import replay as replay_service
+
+    refused: list[str | None] = []
+
+    def write_instead(connection: Any, topic: str, selection: ReplaySelection) -> Any:
+        try:
+            connection.execute(update(dead_letters).where(false()).values(reason_code="late_event"))
+        except DBAPIError as exc:
+            refused.append(getattr(exc.orig, "sqlstate", None))
+        return None
+
+    monkeypatch.setattr(replay_service, "select_for_replay", write_instead)
+
+    find_dead_letters_to_replay(migrated_engine, "events", ReplaySelection())
+
+    assert refused == ["25006"]  # read_only_sql_transaction

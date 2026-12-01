@@ -61,8 +61,11 @@ class ReplayProducer(Protocol):
 def find_dead_letters_to_replay(
     engine: Engine, topic: str, selection: ReplaySelection
 ) -> ReplayCandidates:
-    """Read-only. One snapshot, so the counts agree with the letters while the consumer runs."""
-    with engine.connect().execution_options(isolation_level="REPEATABLE READ") as connection:
+    """Read-only, and PostgreSQL enforces it (`READ ONLY`). One snapshot, so the counts agree with
+    the letters while the consumer runs."""
+    with engine.connect().execution_options(
+        isolation_level="REPEATABLE READ", postgresql_readonly=True
+    ) as connection:
         return select_for_replay(connection, topic, selection)
 
 
