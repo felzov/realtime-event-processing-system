@@ -112,12 +112,17 @@ The reasons are `late_event`, `future_event`, `invalid_received_at`, `database_r
 
 ### The consumer does not start
 
-A setting that cannot be used stops it before it connects, with a Python traceback ending in a
-`ValidationError` for `Settings` and status `1`. The last lines name the setting, for example:
+A setting that cannot be used stops it before it connects, with status `1` and one `ERROR` line
+per refused setting, `invalid setting: <VARIABLE>: <why>`, never with the value given. For example:
 
 ```text
-consumer_close_timeout_s must be longer than consumer_poll_timeout_s
+invalid setting: READY_TIMEOUT_S: Input should be a valid number, unable to parse string as a number
 ```
+
+A rule over several settings names none and gives its message alone, for example
+`invalid setting: Value error, consumer_close_timeout_s must be longer than
+consumer_poll_timeout_s`. It is checked only once every setting is valid on its own, so fixing
+one line can bring up the next.
 
 ## The API
 
@@ -185,7 +190,8 @@ SQLSTATE.
 |--------|---------|
 | `0` | Dry run printed, or every selected dead letter was published and confirmed. |
 | `1` | `reading dead letters failed: <error>` (the database), or some were not confirmed: `some were not confirmed; running the same replay again is safe, the consumer drops the copies it has already counted`. |
-| `2` | Invalid arguments (argparse prints the usage). |
+| `2` | Invalid arguments (argparse prints the usage), or invalid settings: one `invalid setting: <VARIABLE>: <why>` line each, as for the consumer. |
+| `130` | Interrupted (Ctrl+C): `interrupted before anything was published`, or `interrupted while publishing: some or all of the selected dead letters may not have been published, and none of the results were reported; running the same replay again is safe`. |
 
 `refused: <n> dead letter(s) with reason conflicting_duplicate` is not an error: those are never
 replayed.
@@ -195,5 +201,12 @@ replayed.
 | Status | Meaning |
 |--------|---------|
 | `0` | The report was printed. |
-| `1` | `measurement failed: <reason>`, with the end of the services' logs and `all logs: <directory>` (kept). Common reasons: ``creating bench.<id> failed: <NAME>; is `make up` running?``, `migrating the test database failed`, `stopped by SIGTERM`. |
-| `2` | Invalid arguments, a missing `TEST_DATABASE_URL` / `TEST_KAFKA_BOOTSTRAP_SERVERS` (run it as `make measure`), a database not ending in `_test`, or an exported setting: `measure: unset <NAMES>: the measurement runs the services with the default settings, and the report shows those`. |
+| `1` | `measurement failed: <reason>`, with the end of the services' logs and `all logs: <directory>` (kept). Common reasons: ``creating bench.<id> failed: <NAME>; is `make up` running?``, `migrating the test database failed`, `stopped by SIGTERM`, `stopped by SIGINT` (Ctrl+C) or `stopped by SIGHUP` (the terminal closed); the services it started are stopped first. |
+| `2` | Invalid arguments (including a count over 65,535 events: `<argument> gives <n> events; at most 65535`), a missing `TEST_DATABASE_URL` / `TEST_KAFKA_BOOTSTRAP_SERVERS` (run it as `make measure`), a database not ending in `_test`, or an exported setting: `measure: unset <NAMES>: the measurement runs the services with the default settings, and the report shows those`. |
+
+The API and the consumer it starts run in their own sessions, so they outlive a script that cannot
+run its cleanup. After `kill -9` or Ctrl+\ (SIGQUIT), find them and stop each with `kill <pid>`:
+
+```sh
+pgrep -af 'event_pipeline.consumer|uvicorn'
+```
