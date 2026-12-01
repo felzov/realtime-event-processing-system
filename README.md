@@ -40,6 +40,8 @@ Documentation:
 - [Guarantees](docs/guarantees.md): each guarantee, how it is kept, the tests that prove it, and
   what breaks it; ordering, partitioning and assumptions
 - [Limitations](docs/limitations.md), grouped by area
+- [Troubleshooting](docs/troubleshooting.md): what each log line and exit status means, and what
+  to do
 - [Measurements](docs/measurements.md): one laptop's figures, how to reproduce them, their caveats
 - [Architecture](docs/architecture.md): data flow, crash points, components
 - [Architecture decision records](docs/adr/README.md)
