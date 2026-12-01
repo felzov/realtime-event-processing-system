@@ -47,15 +47,20 @@ def summarize(seconds: Sequence[float]) -> Summary:
     )
 
 
+def scheduled_count(rate_per_s: float, duration_s: float) -> int:
+    """How many sends `schedule` gives, without building it."""
+    if rate_per_s <= 0 or duration_s <= 0:
+        raise ValueError("rate and duration must be positive")
+    return max(1, round(rate_per_s * duration_s))
+
+
 def schedule(start: float, rate_per_s: float, duration_s: float) -> list[float]:
     """When each send is due at a fixed rate: `start`, `start + 1/rate`, ...
 
     Freshness is measured from these times, not from when a send happened, so a sender that falls
     behind shows up as added delay instead of being hidden (coordinated omission).
     """
-    if rate_per_s <= 0 or duration_s <= 0:
-        raise ValueError("rate and duration must be positive")
-    count = max(1, round(rate_per_s * duration_s))
+    count = scheduled_count(rate_per_s, duration_s)
     return [start + i / rate_per_s for i in range(count)]
 
 

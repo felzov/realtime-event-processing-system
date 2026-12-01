@@ -10,7 +10,7 @@ Prints a Markdown report on stdout.
     make measure ARGS="--runs 3"
 
 Exit status: 0 report printed, 1 a measurement failed (a service died, a timeout, an answer other
-than 202, a database or broker error, SIGTERM), 2 invalid arguments or settings.
+than 202, a database or broker error, SIGTERM or Ctrl+C), 2 invalid arguments or settings.
 """
 
 import argparse
@@ -61,6 +61,7 @@ from scripts.measurement import (
     missed_slots,
     render,
     schedule,
+    scheduled_count,
     summarize,
 )
 
@@ -74,6 +75,9 @@ HTTP_TIMEOUT_S = 10.0
 POLL_S = 0.2
 STORES = 60
 LOG_TAIL_LINES = 20
+# The counts bind every event id as its own query parameter, and PostgreSQL's protocol allows at
+# most 65,535 parameters in one statement.
+MAX_COUNTED_EVENTS = 65_535
 
 
 class MeasurementError(Exception):
@@ -81,16 +85,21 @@ class MeasurementError(Exception):
 
 
 class TerminatedError(MeasurementError):
-    """SIGTERM asked the measurement to stop."""
+    """SIGTERM or SIGINT (Ctrl+C) asked the measurement to stop."""
 
 
-# Set by the SIGTERM handler; checked where stopping is safe (`check_stop`).
+# SIGHUP too: the services run in their own sessions, so a closed terminal reaches only this script,
+# which must stop them rather than die and leave them running.
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+# Set by the stop signals' handler; checked where stopping is safe (`check_stop`).
 STOP = threading.Event()
+# The signal that set STOP first, for the error message.
+_stop_signal = "SIGTERM"
 
 
 def check_stop() -> None:
     if STOP.is_set():
-        raise TerminatedError("stopped by SIGTERM")
+        raise TerminatedError(f"stopped by {_stop_signal}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -121,6 +130,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rate", type=positive_float, default=50.0, help="M3 events per second")
     parser.add_argument("--duration-s", type=positive_float, default=30.0, help="M3 send time")
     return parser
+
+
+def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
+    """The arguments; exits with status 2 on invalid ones, before anything is started."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.rate * args.duration_s):
+        parser.error("--rate x --duration-s is too large")
+    counts = {
+        "--drain-n": args.drain_n,
+        "--ingest-warmup + --ingest-n": args.ingest_warmup + args.ingest_n,
+        "--rate x --duration-s": scheduled_count(args.rate, args.duration_s),
+    }
+    for name, count in counts.items():
+        if count > MAX_COUNTED_EVENTS:
+            parser.error(f"{name} gives {count} events; at most {MAX_COUNTED_EVENTS}")
+    return args
 
 
 def database_url_from_env() -> SecretStr:
@@ -192,6 +218,9 @@ class Service:
                 stdout=self._log,
                 stderr=subprocess.STDOUT,
                 text=True,
+                # Its own session: Ctrl+C in the terminal reaches this script alone, which then
+                # stops the services in order, instead of every service stopping on its own.
+                start_new_session=True,
             )
         except BaseException:
             self._log.close()
@@ -686,17 +715,21 @@ def measure(
     return Report(header, env, shown, ingest, drain, freshness_runs)
 
 
-def _on_sigterm(signum: int, _frame: FrameType | None) -> None:
-    # Only a flag: the script raises TerminatedError at its next `check_stop`, and the `finally`
-    # blocks stop the services (the default action would end this process alone and leave them
-    # running). Raising here would interrupt whatever runs at that moment: a database driver, or
-    # the stop of one service, abandoning the ones after it. A repeated SIGTERM only sets the flag
-    # again. `main` restores the previous handler.
+def _on_stop_signal(signum: int, _frame: FrameType | None) -> None:
+    # SIGTERM; SIGINT (Ctrl+C), which would otherwise raise KeyboardInterrupt wherever the script
+    # is; SIGHUP (the terminal closed). Only a flag: the script raises TerminatedError at its next
+    # `check_stop`, and the `finally` blocks stop the services (the default action would end this
+    # process alone and leave them running). Raising here would interrupt whatever runs at that
+    # moment: a database driver, or the stop of one service, abandoning the ones after it. A
+    # repeated signal only sets the flag again. `main` restores the previous handlers.
+    global _stop_signal
+    if not STOP.is_set():
+        _stop_signal = signal.Signals(signum).name
     STOP.set()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    args = parse_arguments(argv)
     try:
         database_url = database_url_from_env()
         kafka = kafka_from_env()
@@ -712,14 +745,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
     STOP.clear()
-    previous = signal.signal(signal.SIGTERM, _on_sigterm)
+    previous = {signum: signal.signal(signum, _on_stop_signal) for signum in STOP_SIGNALS}
     try:
         report = measure(args, kafka, database_url, sys.argv[1:] if argv is None else argv)
     except MeasurementError as error:
         print(f"measurement failed: {error}", file=sys.stderr)
         return 1
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
     print(render(report))
     return 0
 

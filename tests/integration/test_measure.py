@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -42,6 +43,9 @@ def start(kafka: str, database_url: str, *args: str) -> subprocess.Popen[str]:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        # Its own process group, as a shell gives a foreground job, so a test can send SIGINT to
+        # the group the way Ctrl+C in a terminal does.
+        start_new_session=True,
     )
 
 
@@ -149,8 +153,19 @@ def test_an_unreachable_broker_stops_with_status_1_and_no_traceback(
     assert password(test_database_url) not in out + err
 
 
-def test_sigterm_stops_the_services_it_started_and_exits_1(
-    kafka_bootstrap: str, test_database_url: SecretStr
+@pytest.mark.parametrize(
+    ("name", "send"),
+    [
+        ("SIGTERM", lambda process: process.send_signal(signal.SIGTERM)),
+        # Ctrl+C in a terminal: SIGINT to every process of the foreground group.
+        ("SIGINT", lambda process: os.killpg(process.pid, signal.SIGINT)),
+    ],
+)
+def test_a_stop_signal_stops_the_services_it_started_and_exits_1(
+    name: str,
+    send: Callable[[subprocess.Popen[str]], None],
+    kafka_bootstrap: str,
+    test_database_url: SecretStr,
 ) -> None:
     # A backlog large enough that the consumer is still draining it when the signal comes.
     process = start(
@@ -164,11 +179,17 @@ def test_sigterm_stops_the_services_it_started_and_exits_1(
         consumers = [c for c in children(process.pid) if "event_pipeline.consumer" in cmdline(c)]
         time.sleep(0.1)
 
-    process.send_signal(signal.SIGTERM)
+    # The services in their own sessions: Ctrl+C reaches the script alone, which stops them in
+    # order. Asserted only after the script was stopped, so a failure leaves nothing running.
+    own_session = all(os.getpgid(c) != os.getpgid(process.pid) for c in consumers)
+    send(process)
     out, err = finish(process, STOPPED_WITHIN_S)
 
+    assert own_session, "a service shares the script's process group"
+
     assert process.returncode == 1, err
-    assert "measurement failed: stopped by SIGTERM" in err
+    assert f"measurement failed: stopped by {name}" in err
+    assert "all logs: " in err
     assert "Traceback" not in err
     assert out == ""
     assert not [c for c in consumers if running(c)], "the consumer outlived the script"

@@ -246,13 +246,17 @@ def test_logs_are_removed_after_a_measurement_that_succeeded() -> None:
 
 @pytest.fixture
 def sigterm_handler() -> Iterator[None]:
-    """The script's handler installed, with a clear stop flag; both restored afterwards."""
+    """The script's handler installed for SIGTERM and SIGINT, with a clear stop flag; all
+    restored afterwards."""
     measure.STOP.clear()
-    previous = signal.signal(signal.SIGTERM, measure._on_sigterm)
+    previous = {
+        signum: signal.signal(signum, measure._on_stop_signal) for signum in measure.STOP_SIGNALS
+    }
     try:
         yield
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
         measure.STOP.clear()
 
 
@@ -343,3 +347,16 @@ def test_a_backlog_applied_within_one_clock_tick_is_a_measurement_error() -> Non
     assert backlog_rate(3, [10.0, 10.5, 11.0]) == 2.0
     with pytest.raises(MeasurementError, match="within one clock tick; use a larger --drain-n"):
         backlog_rate(3, [10.0, 10.0, 10.0])
+
+
+@pytest.mark.usefixtures("sigterm_handler")
+def test_sigint_only_sets_the_stop_flag_and_is_named_in_the_error() -> None:
+    # Ctrl+C: the same flag as SIGTERM, instead of a KeyboardInterrupt raised wherever the script
+    # happens to be (a traceback, and the services' log directory never printed).
+    os.kill(os.getpid(), signal.SIGINT)
+    deadline = time.monotonic() + 5
+    while not measure.STOP.is_set() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    with pytest.raises(measure.TerminatedError, match=r"^stopped by SIGINT$"):
+        measure.check_stop()
