@@ -287,3 +287,27 @@ def test_describe_partitions_groups_by_topic_and_says_none_for_an_empty_list() -
         )
         == "a [2], b [0, 1]"
     )
+
+
+def test_invalid_settings_log_one_line_each_and_exit_1(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.chdir(tmp_path)  # no .env
+    monkeypatch.setenv("READY_TIMEOUT_S", "not-a-number-MARKER")
+    monkeypatch.setattr(consumer_main, "Consumer", _StubConsumer)
+    monkeypatch.setattr(consumer_main, "make_engine", lambda settings: _StubEngine())
+    monkeypatch.setattr(consumer_main, "_stop_on_signals", lambda stop, watchdog: None)
+    monkeypatch.setattr(consumer_main, "run", lambda *args, **kwargs: None)
+
+    with caplog.at_level(logging.WARNING, logger="event_pipeline.consumer"):
+        status = consumer_main.main()
+
+    # Not 2: that status means "did not stop within CONSUMER_CLOSE_TIMEOUT_S".
+    assert status == consumer_main.EXIT_FAILED == 1
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (
+            logging.ERROR,
+            "invalid setting: READY_TIMEOUT_S: Input should be a valid number, unable to parse "
+            "string as a number",
+        )
+    ]
