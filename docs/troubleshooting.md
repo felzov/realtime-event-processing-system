@@ -6,7 +6,8 @@ name in parentheses is librdkafka's own. Errors from the database are always sho
 SQLSTATE only, never by message, because a message can repeat stored values.
 
 The consumer (`make consumer`) logs at `INFO` and above. The API under `make run` shows only
-`WARNING` and above from this project (README, limitations). Neither prints an event's contents.
+`WARNING` and above from this project ([limitations](limitations.md#logging)). Neither prints an
+event's contents.
 
 ## The consumer
 
@@ -74,7 +75,7 @@ event <event_id> skipped at partition <p> offset <o>: database_rejected, Integri
 ```
 
 Deploy the matching code, then replay them: `make replay ARGS="--reason database_rejected"` lists
-them, and adding `--execute` publishes them (README, replaying dead letters).
+them, and adding `--execute` publishes them ([replaying dead letters](replay.md)).
 
 ### The stop line names a Kafka error
 
@@ -101,7 +102,7 @@ up on the client; restart the consumer.
 ### A message was not counted
 
 The consumer dead-lettered it and moved on. The line names the reason; the `dead_letters` table
-holds the message, and the README's dead-letter table says what to do for each reason.
+holds the message, and [replaying dead letters](replay.md) says what to do for each reason.
 
 ```text
 invalid message skipped at partition <p> offset <o>: <violation codes>
