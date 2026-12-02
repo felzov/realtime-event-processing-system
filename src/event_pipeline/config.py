@@ -7,7 +7,7 @@ setup, not measured values.
 from datetime import timedelta
 from typing import Self
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
@@ -243,3 +243,18 @@ class Settings(BaseSettings):
                 f"{BACKSTOP_MARGIN_MS} ms"
             )
         return self
+
+
+def describe_invalid_settings(error: ValidationError) -> list[str]:
+    """One line per refused setting, for the processes that read Settings to print or log.
+
+    Each line names the environment variable and says why, never the value given (a database URL
+    holds a password): the input is left out here, and `hide_input_in_errors` keeps it out of the
+    messages. A rule over several settings has no variable and gives its message alone, which may
+    quote the numbers it compares.
+    """
+    lines = []
+    for item in error.errors(include_url=False, include_input=False, include_context=False):
+        names = ", ".join(str(part).upper() for part in item["loc"])
+        lines.append(f"{names}: {item['msg']}" if names else item["msg"])
+    return lines

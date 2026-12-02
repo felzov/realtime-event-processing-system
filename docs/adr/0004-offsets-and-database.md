@@ -229,6 +229,13 @@ PostgreSQL and Kafka. No decision changes; what they showed:
 - Same `event_id` with a different body: the second one is treated as a duplicate and ignored.
   From phase 5 it is also detected and logged (decision 13).
 
+**Update 2026-12-01 (phase 8, slice 2):** one consumer applied about 276 events per second, about
+3.6 ms per event with the whole loop included (one apply transaction and one synchronous offset
+commit each; median of three runs, one laptop, everything co-located). An event sent through the API
+at 50 per second was applied 8.5 ms after it was due at the median, 9.4 ms at p95. Nothing in this
+project needs more, so batching (below) stays not done. Method, caveats and the full report:
+[measurements](../measurements.md).
+
 ## Alternatives considered
 
 - **Offsets stored in PostgreSQL**, in the same transaction as the aggregate change, with the

@@ -41,8 +41,16 @@ def test_watchdog_exits_even_when_logging_is_blocked(monkeypatch: pytest.MonkeyP
         assert not expire.is_alive(), "the watchdog waited for the logging lock"
         assert exits == [EXIT_CLOSE_TIMEOUT]
     finally:
+        # The watchdog's report thread is blocked on that lock and logs once it is released. Left
+        # running, its record could reach the next test's caplog (seen once in a full run). Found
+        # before the release: once released it may finish before it could be found.
+        reports = [t for t in threading.enumerate() if t.name.endswith("(_report)")]
         handler.release()
+        for report in reports:
+            report.join(5)
         consumer_main.logger.removeHandler(handler)
+    assert reports, "the report thread was not found to wait for"
+    assert not any(report.is_alive() for report in reports)
 
 
 def test_non_fatal_client_error_is_a_warning(caplog: pytest.LogCaptureFixture) -> None:
@@ -279,3 +287,27 @@ def test_describe_partitions_groups_by_topic_and_says_none_for_an_empty_list() -
         )
         == "a [2], b [0, 1]"
     )
+
+
+def test_invalid_settings_log_one_line_each_and_exit_1(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.chdir(tmp_path)  # no .env
+    monkeypatch.setenv("READY_TIMEOUT_S", "not-a-number-MARKER")
+    monkeypatch.setattr(consumer_main, "Consumer", _StubConsumer)
+    monkeypatch.setattr(consumer_main, "make_engine", lambda settings: _StubEngine())
+    monkeypatch.setattr(consumer_main, "_stop_on_signals", lambda stop, watchdog: None)
+    monkeypatch.setattr(consumer_main, "run", lambda *args, **kwargs: None)
+
+    with caplog.at_level(logging.WARNING, logger="event_pipeline.consumer"):
+        status = consumer_main.main()
+
+    # Not 2: that status means "did not stop within CONSUMER_CLOSE_TIMEOUT_S".
+    assert status == consumer_main.EXIT_FAILED == 1
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (
+            logging.ERROR,
+            "invalid setting: READY_TIMEOUT_S: Input should be a valid number, unable to parse "
+            "string as a number",
+        )
+    ]

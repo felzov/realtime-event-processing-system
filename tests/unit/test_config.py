@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from event_pipeline.broker.config import consumer_config, producer_config
 from event_pipeline.broker.topics import TopicSpec, events_topic
-from event_pipeline.config import Settings
+from event_pipeline.config import Settings, describe_invalid_settings
 from event_pipeline.data.errors import RetryPolicy
 
 
@@ -388,3 +388,27 @@ def test_the_retry_policy_comes_from_the_settings() -> None:
     ).db_retry_policy()
 
     assert policy == RetryPolicy(attempts=5, first_backoff_s=0.5, max_backoff_s=2.0)
+
+
+def test_describe_invalid_settings_names_the_variable_and_never_the_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", f"mysql://app:{DB_PASSWORD}@127.0.0.1/events")
+
+    with pytest.raises(ValidationError) as exc_info:
+        make_settings()
+    lines = describe_invalid_settings(exc_info.value)
+
+    assert lines == [
+        "DATABASE_URL: Value error, database_url must start with postgresql+psycopg://",
+    ]
+    assert DB_PASSWORD not in "\n".join(lines)
+
+
+def test_describe_invalid_settings_without_a_variable_gives_the_message_alone() -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        make_settings(consumer_poll_timeout_s=5, consumer_close_timeout_s=2)
+
+    assert describe_invalid_settings(exc_info.value) == [
+        "Value error, consumer_close_timeout_s must be longer than consumer_poll_timeout_s"
+    ]

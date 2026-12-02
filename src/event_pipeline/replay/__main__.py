@@ -11,23 +11,25 @@ positions, reasons, event ids and counts, never a key or a value.
 
 Exit status: 0 when everything selected was published (or listed, in a dry run, or nothing was
 selected); 1 when a message was not confirmed by the broker or the database failed; 2 for invalid
-arguments.
+arguments or settings; 130 when interrupted (Ctrl+C).
 """
 
 import argparse
 import logging
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
 
 from confluent_kafka import Producer
+from pydantic import ValidationError
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from event_pipeline.broker.config import producer_config
 from event_pipeline.broker.publisher import Delivered, Delivery, log_client_error
-from event_pipeline.config import Settings
+from event_pipeline.config import Settings, describe_invalid_settings
 from event_pipeline.data.engine import make_engine
 from event_pipeline.data.errors import describe_database_error
 from event_pipeline.domain.dead_letters import (
@@ -41,6 +43,7 @@ from event_pipeline.services.replay import find_dead_letters_to_replay, publish_
 
 EXIT_NOT_PUBLISHED = 1
 EXIT_USAGE = 2
+EXIT_INTERRUPTED = 130  # 128 + SIGINT, as a shell reports a job ended by Ctrl+C
 
 
 def parse_instant(text: str) -> datetime:
@@ -122,11 +125,41 @@ def report_left_out(candidates: ReplayCandidates) -> None:
         print(f"refused: {candidates.refused} dead letter(s) with reason {refused}")
 
 
+@dataclass
+class _Progress:
+    publishing: bool = False
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    progress = _Progress()
+    try:
+        return _replay(argv, progress)
+    except KeyboardInterrupt:
+        # Ctrl+C: one line instead of a traceback. Once publishing has started, messages still in
+        # the producer's queue are dropped unsent and no result is printed; a repeated replay is
+        # safe, since the consumer drops a copy it has already counted.
+        if progress.publishing:
+            print(
+                "interrupted while publishing: some or all of the selected dead letters may not "
+                "have been published, and none of the results were reported; running the same "
+                "replay again is safe",
+                file=sys.stderr,
+            )
+        else:
+            print("interrupted before anything was published", file=sys.stderr)
+        return EXIT_INTERRUPTED
+
+
+def _replay(argv: Sequence[str] | None, progress: _Progress) -> int:
     parser = build_parser()
     selection, execute = parse_selection(parser, argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    settings = Settings()
+    try:
+        settings = Settings()
+    except ValidationError as exc:
+        for line in describe_invalid_settings(exc):
+            print(f"invalid setting: {line}", file=sys.stderr)
+        return EXIT_USAGE
     topic = settings.events_topic
 
     engine = make_engine(settings)
@@ -150,6 +183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("dry run: nothing published; add --execute to publish them")
         return 0
 
+    progress.publishing = True
     producer = Producer({**producer_config(settings), "error_cb": log_client_error})
     outcomes = publish_dead_letters(producer, topic, letters, settings.publish_backstop_s)
     for stored, outcome in zip(letters, outcomes, strict=True):

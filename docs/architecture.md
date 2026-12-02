@@ -1,10 +1,10 @@
 # Architecture
 
-This is the **target** design. Ingest, the consumer, the aggregates, the query API, the
-late-event policy, restart and rebalance handling, and the dead-letter path with replay are built
-(phases 1–6), and tested against a killed process, a lost database and a lost broker (phase 7);
-the [component table](#components) says which phase builds each part. Decisions are recorded in
-[ADRs](adr/README.md).
+The design as built. Ingest, the consumer, the aggregates, the query API, the late-event policy,
+restart and rebalance handling, and the dead-letter path with replay were built in phases 1–6,
+tested against a killed process, a lost database and a lost broker in phase 7, and documented and
+measured in phase 8; the [component table](#components) says which phase built each part.
+Decisions are recorded in [ADRs](adr/README.md).
 
 The broker is Apache Kafka 4.3.2 in KRaft mode, used through `confluent-kafka`; the consumer and
 the database access are synchronous ([ADR 0002](adr/0002-broker-and-client-stack.md)).
@@ -32,48 +32,13 @@ flowchart LR
   A replay publishes dead letters back to the topic, never into the aggregate tables, so a replayed
   message goes through deduplication, the lateness rule and per-store order like any other.
 
-## Guarantees this design aims for
+## Guarantees
 
-- **At-least-once delivery.** The same event can reach the consumer more than once: a client
-  retry, a producer retry, a consumer crash or a rebalance. A duplicate `event_id` never changes an
-  aggregate twice; one reused for different content is detected and logged, and the first applied
-  copy stays counted (ADR 0004, decision 13).
-- **The ingest API reports only what it observed.** It answers `202 Accepted` only after the broker
-  confirmed the write with `acks=all` (ADR 0003).
-- **The offset follows the database.** A consumer commits an event's offset only after the
-  database transaction holding that event's effect has committed (ADR 0004).
-- **Event time decides the window.** Windows come from `occurred_at`, not from when the event was
-  processed (ADR 0001; the late-event policy is ADR 0005).
-- **A poison event does not block its partition.** It goes to the dead-letter path with a reason
-  code, and the offset moves on (ADR 0006).
-
-Each becomes a claim only when a test proves it. So far:
-
-- At-least-once with deduplication, and the offset following the database: demonstrated against
-  real Kafka and PostgreSQL in phase 3 (`tests/integration/test_aggregation.py`,
-  `tests/integration/test_consumer.py`, including a redelivery after crash point B). Restarts in
-  phase 5: a stop mid-stream, crash point A, a new group re-reading the topic
-  (`tests/integration/test_consumer.py`); and a rebalance, a second consumer joining and the first
-  leaving while events arrive (`tests/integration/test_rebalance.py`). A reused `event_id` with
-  different content: phase 5 (`tests/unit/test_fingerprint.py`,
-  `tests/integration/test_aggregation.py`, `tests/integration/test_consumer.py`).
-- Ingest reporting only what it observed: phase 2 (`tests/api/test_events.py`,
-  `tests/integration/test_ingest_api.py`).
-- Event time decides the window, and late or future events do not count: phases 1 and 4
-  (`tests/unit/test_windows.py`, `tests/unit/test_lateness.py`, the consumer tests).
-- Poison events: phase 6. Invalid, late, future and unstamped messages, conflicting duplicates and
-  events the database rejects (SQLSTATE class 22 or 23) are dead-lettered before their offset moves
-  on, and the next message on the partition is processed; a transient database error is retried,
-  then stops the consumer without committing (`tests/unit/test_consumer_loop.py`,
-  `tests/unit/test_db_errors.py`, `tests/integration/test_consumer.py`). A replayed late event
-  counts once after the limit is raised, a second replay is a duplicate, and conflicting duplicates
-  are refused (`tests/unit/test_replay.py`, `tests/integration/test_replay.py`).
-- The same guarantees under real failures, phase 7 (`tests/integration/test_consumer.py`, through
-  `tests/integration/fault_proxy.py`): the consumer process killed at crash point B and inside a
-  transaction; the database refusing connections, the connection cut inside a transaction, and a
-  `COMMIT` whose answer is lost; the broker hung or cut at ingest (bounded `503`, or `202` with one
-  copy) and during the consumer's offset commit (a duplicate after the session expires, or a stop
-  without commit when the broker refuses connections that long).
+The guarantees this design keeps (at-least-once delivery with deduplication, the offset following
+the database, ingest reporting only what it observed, event time deciding the window, poison
+events not blocking a partition), the mechanism behind each, the tests that prove it and what
+breaks it are in [guarantees](guarantees.md), together with the ordering scope and the
+assumptions.
 
 ## Consume, apply, commit
 
@@ -159,4 +124,4 @@ business rules.
 | Restart and rebalance handling | Restart resumes at the committed offset (tested); `cooperative-sticky` assignment; an offset commit refused by a membership change is a WARNING, not a failure; assignments and revocations logged (ADR 0004, decisions 9-12) | 5 | Built |
 | Dead-letter path and replay (`make replay`) | `dead_letters` table, written before the offset commit for invalid, late, future, unstamped, conflicting and database-rejected messages; transient database errors retried in place (`data/errors.py` classifies by SQLSTATE); `services/replay.py` publishes the selected dead letters (newest per message: event id, key and value, `conflicting_duplicate` refused, dry run by default) to the topic and waits for every delivery report | 6 | Built |
 | Failure tests (`tests/integration/fault_proxy.py`) | Process killed at crash point B and inside a transaction; database refused, cut, `COMMIT` answer lost; broker hung, cut or refusing at ingest and during the offset commit | 7 | Built |
-| Guarantee and limitation docs, measurements | Written guarantees and a repeatable measurement script | 8 | Not built |
+| Guarantee, limitation and troubleshooting docs, measurements (`make measure`) | [Guarantees](guarantees.md) with their proving tests, [limitations](limitations.md) by area, [troubleshooting](troubleshooting.md) for every log line and exit status; `scripts/measure.py` runs the real API and consumer on a bench topic and reports ingest latency, drain rate and freshness ([measurements](measurements.md)) | 8 | Built |

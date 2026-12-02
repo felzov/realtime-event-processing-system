@@ -30,9 +30,10 @@ import threading
 from types import FrameType
 
 from confluent_kafka import Consumer, KafkaError, TopicPartition
+from pydantic import ValidationError
 
 from event_pipeline.broker.config import consumer_config
-from event_pipeline.config import Settings
+from event_pipeline.config import Settings, describe_invalid_settings
 from event_pipeline.consumer.loop import ConsumerFailedError, describe_error, raised_at, run
 from event_pipeline.data.engine import make_engine
 from event_pipeline.domain.dead_letters import DeadLetter
@@ -144,7 +145,13 @@ def subscribe(consumer: Consumer, topic: str) -> None:
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    settings = Settings()
+    try:
+        settings = Settings()
+    except ValidationError as exc:
+        # Status 1, not 2: the consumer's 2 means it did not stop within CONSUMER_CLOSE_TIMEOUT_S.
+        for line in describe_invalid_settings(exc):
+            logger.error("invalid setting: %s", line)
+        return EXIT_FAILED
     stop = threading.Event()
     watchdog = CloseWatchdog(settings.consumer_close_timeout_s)
     _stop_on_signals(stop, watchdog)

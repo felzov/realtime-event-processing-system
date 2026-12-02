@@ -588,3 +588,75 @@ def _without_event_id(letter: StoredDeadLetter) -> StoredDeadLetter:
         letter=DeadLetter(**{**_fields(letter.letter), "event_id": None}),
         dead_lettered_at=letter.dead_lettered_at,
     )
+
+
+def test_invalid_settings_exit_2_with_one_line_each_and_no_value(
+    wire: Callable[..., Wired], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wired = wire(ReplayCandidates(letters=(), superseded=0, refused=0))
+    # Two refused fields. (A rule over several settings, such as close > poll timeout, is only
+    # checked once every field is valid, so it cannot be one of two lines here.)
+    monkeypatch.setenv("DATABASE_URL", "mysql://app:pw-MARKER@127.0.0.1/events")
+    monkeypatch.setenv("READY_TIMEOUT_S", "not-a-number-MARKER")
+
+    status = replay_main.main([])
+
+    err = capsys.readouterr().err
+    assert status == replay_main.EXIT_USAGE
+    assert sorted(err.splitlines()) == [
+        "invalid setting: DATABASE_URL: Value error, database_url must start with "
+        "postgresql+psycopg://",
+        "invalid setting: READY_TIMEOUT_S: Input should be a valid number, unable to parse "
+        "string as a number",
+    ]
+    assert "MARKER" not in err
+    assert wired.selections == []
+
+
+@pytest.mark.parametrize(
+    ("interrupted_in", "line"),
+    [
+        ("reading", "interrupted before anything was published"),
+        (
+            "publishing",
+            "interrupted while publishing: some or all of the selected dead letters may not have "
+            "been published, and none of the results were reported; running the same replay "
+            "again is safe",
+        ),
+    ],
+)
+def test_ctrl_c_ends_with_one_line_and_status_130(
+    line: str,
+    interrupted_in: str,
+    wire: Callable[..., Wired],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    wire(ReplayCandidates(letters=(stored(1),), superseded=0, refused=0))
+
+    def interrupt(*args: Any) -> Any:
+        raise KeyboardInterrupt
+
+    target = (
+        "find_dead_letters_to_replay" if interrupted_in == "reading" else "publish_dead_letters"
+    )
+    monkeypatch.setattr(replay_main, target, interrupt)
+
+    status = replay_main.main(["--execute"])
+
+    assert status == replay_main.EXIT_INTERRUPTED == 130
+    assert capsys.readouterr().err == line + "\n"
+
+
+def test_ctrl_c_in_a_dry_run_says_nothing_was_published(
+    wire: Callable[..., Wired], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wire(ReplayCandidates(letters=(stored(1),), superseded=0, refused=0))
+
+    def interrupt(*args: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(replay_main, "report_left_out", interrupt)
+
+    assert replay_main.main([]) == replay_main.EXIT_INTERRUPTED
+    assert capsys.readouterr().err == "interrupted before anything was published\n"
