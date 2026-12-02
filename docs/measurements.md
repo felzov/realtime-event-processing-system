@@ -30,7 +30,8 @@ The three measurements:
 - **M1 ingest latency:** `POST /events` to `202`, 500 requests one at a time over one kept-alive
   connection, after 50 untimed ones.
 - **M2 consumer drain rate:** one consumer started on a backlog of 5000 events produced directly to
-  the topic; events per second from the first to the last event's database transaction.
+  the topic; events per second from the first to the last event's database transaction (n − 1
+  intervals for n events).
 - **M3 end-to-end freshness:** 50 events per second for 30 seconds through the API, each timed from
   when its send was due to the start of the transaction that applied it.
 
@@ -60,8 +61,8 @@ The three runs agree closely: M1 p50 between 7.8 and 8.0 ms, M2 between 269 and 
 - **What the 8 ms are made of was not isolated.** The producer runs with librdkafka's default
   `linger.ms` (5 ms; `producer_config` does not set it), the longest known fixed wait on the ingest
   path, so it is probably a large part. Tuning was out of scope for this phase.
-- **The maxima are single events.** M3's maxima (33 to 52 ms) and the one late send are isolated
-  outliers on a shared laptop; their cause was not investigated.
+- **The maxima are single events.** M3's maxima (33 to 52 ms) and the one late send are single
+  values on a shared laptop; whether they cluster, and why they happen, was not investigated.
 
 ## Limits of this measurement
 

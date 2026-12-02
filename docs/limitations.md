@@ -97,6 +97,10 @@ is a learning project run on one machine, not a production service.
 - Nothing reports whether a window is final. By ADR 0005 a window ending at `W_end` no longer
   changes once ingest time passes `W_end + ALLOWED_LATENESS_S` and the consumer has caught up.
 - The consumer trusts the `received_at` header: anyone who can write to the topic can set it.
+- `ALLOWED_LATENESS_S` (300 s) and `MAX_FUTURE_SKEW_S` (60 s) are assumptions, not measured delays.
+- The API and the consumer read `MAX_FUTURE_SKEW_S` each from their own settings. Run with
+  different values, an event the API accepted can be dead-lettered as `future_event`, or one the
+  consumer would accept can be refused with `422`.
 
 ## Duplicates
 
@@ -114,8 +118,7 @@ is a learning project run on one machine, not a production service.
   header and conflicting duplicates are written to the `dead_letters` table (the message as it was
   read, a reason code and a detail without values) before their offset is committed, and logged
   with a WARNING (ADR 0006). Only the `received_at` header is kept. Nothing deletes dead letters,
-  and there is no API to read them: it takes a SQL query. `ALLOWED_LATENESS_S` (300 s) and
-  `MAX_FUTURE_SKEW_S` (60 s) are assumptions, not measured delays.
+  and there is no API to read them: it takes a SQL query.
 - `processed_events` grows by one row per event and `dead_letters` by one per message not counted;
   neither is ever pruned (ADR 0006, decision 8). Deleting old dead letters is a manual `DELETE`.
 - A dead letter is not marked as replayed, so every replay with the same selection publishes it

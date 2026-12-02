@@ -16,7 +16,7 @@ The consumer (`make consumer`) logs at `INFO` and above. The API under `make run
 |--------|-----------|---------|
 | `0` | `stopped` | Stopped on SIGTERM or SIGINT after finishing its current event. |
 | `1` | `stopped after a failure` | Stopped on an error, without committing the offset of the message it was on; a restart reads that message again. The `ERROR` line before it says why (below). |
-| `2` | `did not stop within <seconds> s; exiting` | Stopping took longer than `CONSUMER_CLOSE_TIMEOUT_S`: after a stop request (the current event, or leaving the group, did not finish in time), or after a failure (leaving the group hung, for example with the broker unreachable; the stop line comes first and `stopped after a failure` never does). A transaction still open is rolled back, and the event whose offset was not committed is read again on restart. |
+| `2` | `did not stop within <seconds> s; exiting` | Stopping took longer than `CONSUMER_CLOSE_TIMEOUT_S`: after a stop request (the current event, or leaving the group, did not finish in time), or after a failure (leaving the group hung, for example with the broker unreachable; the stop line, or `consumer failed: …` for a failure outside the loop, comes first and `stopped after a failure` never does). A transaction still open is rolled back, and the event whose offset was not committed is read again on restart. |
 
 A supervisor that restarts the consumer is assumed: nothing in this project restarts it.
 
@@ -33,16 +33,18 @@ consumer stopping: <error> at partition <p> offset <o> event <event_id> (<file>:
   `KafkaException <NAME> (<librdkafka text>)`, `OffsetCommitError <text>`, or a bare class name.
   The tables below say which are transient or expected. A bare class name not listed there (other
   than the pool's `TimeoutError`) is a bug.
-- `offset None event None` means it failed before reading a message (subscribing, joining the
-  group); `event None` with an offset means the message was not a valid event.
+- `offset None event None` means it failed before reading a message (joining the group, a missing
+  topic); `event None` with an offset means the message was not a valid event.
 - `(<file>:<line> in <function>)` is the innermost frame in this project's code.
 - Two suffixes can follow. `; apply failed 3 of 3 attempts` (or `dead letter failed …`) means a
   transient database error outlasted `DB_APPLY_ATTEMPTS`; `…, and a stop was requested before the
   next` means SIGTERM arrived during a pause. `; it was being dead-lettered as <reason>` means it
   failed while recording a dead letter.
 
-A failure outside the loop is logged as `consumer failed: <error> (<where>)` instead, also with
-status `1`.
+A failure outside the loop (subscribing, for example) is logged as
+`consumer failed: <error> (<where>)` instead, also with status `1`. `<where>` is
+`<file>:<line> in <function>`, or `outside event_pipeline` when no frame of this project's code
+raised it, or `no traceback`.
 
 ### The stop line names a database error
 
@@ -81,17 +83,17 @@ them, and adding `--execute` publishes them (README, replaying dead letters).
 | `KafkaException UNKNOWN_TOPIC_OR_PART (Subscribed topic not available: <topic>: …)` | The topic in `EVENTS_TOPIC` does not exist; auto-create is off. | `make topics`, or fix `EVENTS_TOPIC`. |
 | `KafkaException INCONSISTENT_GROUP_PROTOCOL (JoinGroup failed: …)` | Another member of the group uses another assignment strategy: a consumer from before phase 5 (`range`) is still running. | Stop every consumer of the group, then start them again. |
 | `KafkaException _MAX_POLL_EXCEEDED (…)` | The consumer spent longer than `CONSUMER_MAX_POLL_INTERVAL_MS` on one event (retries included) and was removed from the group. The `offset not committed … UNKNOWN_MEMBER_ID …` WARNING for that event's commit comes first. | Find what was slow in the lines before; restart. |
-| `OffsetCommitError <NAME> (<text>)` or `OffsetCommitError the commit returned no partitions` | The broker refused the offset commit for a reason other than a group membership change, or answered without the partition. The event was applied; its offset is not committed. | Restart: the event is redelivered and dropped as a duplicate. Look the error name up if it repeats. |
+| `OffsetCommitError <NAME> (<text>)` or `OffsetCommitError the commit returned no partitions` | The broker refused the offset commit for a reason other than a group membership change, or answered without the partition. The event was applied; its offset is not committed. `GROUP_ID_NOT_FOUND` was seen once in a test, for a commit in flight while the broker refused connections in a group with no committed offset yet; its cause was not verified, and neither was its form here: a refused commit stops the consumer as `OffsetCommitError <NAME> (…)` when the broker refuses one partition, or as `KafkaException <NAME> (…)` when the commit call itself fails. | Restart: the event is redelivered and dropped as a duplicate. Look the error name up if it repeats. |
 | `KafkaException _WAIT_COORD (…)` | The broker refused connections for longer than `CONSUMER_SESSION_TIMEOUT_MS` while an offset commit waited (a broker restart). | `make up`; restart. The event is redelivered and dropped as a duplicate. |
 
 `fatal kafka client error, the consumer is unusable: <NAME>: <text>` (ERROR) means librdkafka gave
 up on the client; restart the consumer.
 
-### Warnings that need no action
+### Log lines that need no action
 
 | Line | Meaning |
 |------|---------|
-| `kafka client error: <NAME>: <text>` | A broker connection dropped (`_TRANSPORT`, `_ALL_BROKERS_DOWN`). librdkafka reconnects on its own; meanwhile the consumer receives nothing. If it repeats, check `make up`. |
+| `kafka client error: <NAME>: <text>` (WARNING) | A broker connection dropped (`_TRANSPORT`, `_ALL_BROKERS_DOWN`). librdkafka reconnects on its own; meanwhile the consumer receives nothing. If it repeats, check `make up`. The API's producer logs the same line. |
 | `offset not committed at partition <p> offset <o> event <event_id>: <error>; the group membership changed, so the event may be redelivered` | A rebalance or an eviction refused the commit (`ILLEGAL_GENERATION`, `UNKNOWN_MEMBER_ID`, `REBALANCE_IN_PROGRESS`). The event was applied; a redelivery is dropped as a duplicate. Many of these mean the group keeps rebalancing. |
 | `partitions assigned: <topic> [<partitions>]`, `partitions revoked: …` (INFO) | Consumers joined or left the group. |
 | `dead letter at partition <p> offset <o> was already recorded at this position: a redelivery, a retry after an unconfirmed commit, or an offset reused after the topic was recreated` | The message was dead-lettered before and read again. Nothing is written twice. |
@@ -103,12 +105,22 @@ holds the message, and the README's dead-letter table says what to do for each r
 
 ```text
 invalid message skipped at partition <p> offset <o>: <violation codes>
-event <event_id> skipped at partition <p> offset <o>: <reason>
+event <event_id> skipped at partition <p> offset <o>: <reason>, <detail>
 event <event_id> skipped at partition <p> offset <o>: conflicting_duplicate, its event_id was already counted with different content
 ```
 
 The reasons are `late_event`, `future_event`, `invalid_received_at`, `database_rejected` and
-`conflicting_duplicate`; an invalid message is `invalid_event`.
+`conflicting_duplicate`; an invalid message is `invalid_event`. A late or future event's detail is
+the delay, `received <seconds> s after occurred_at` (or `before`); a rejected event's is the
+database error's classes and SQLSTATE; `invalid_received_at` has none.
+
+### The consumer counts nothing and has no stop line
+
+No stop line and no error from this project (librdkafka may still log its own timeouts): a broker
+that hangs (rather than refusing connections) holds the offset commit, and a database that hangs
+holds the transaction until the operating system gives up on the socket (see
+[limitations](limitations.md#broker-and-consumer-group)). Nothing is lost or counted twice.
+Check the broker and the database; restarting the consumer is safe.
 
 ### The consumer does not start
 
@@ -141,6 +153,7 @@ not ready: <cause>
 | `LEADER_NOT_AVAILABLE` | A partition has no leader (the broker is starting). | Wait. |
 | `poll_thread_dead` | The producer's poll thread died; an `ERROR` with a traceback, `producer poll thread died; delivery reports are no longer served`, came first. | Restart the API; the traceback shows the bug. |
 | `publisher_closed` | The API is shutting down. | None. |
+| Another Kafka error name, for example `_TIMED_OUT` | The metadata request failed with that error: from librdkafka itself (a leading `_`) or from the broker. | Look the name up; `make up`. |
 | `db_unavailable` | No database connection, or the check ran past `READY_TIMEOUT_S`. | `make up`; check `DATABASE_URL`. |
 | `migration_missing` | The database has no migration table. | `make db-migrate`. |
 | `migration_mismatch` | The database is at another revision than the code expects. | `make db-migrate` if the database is behind; deploy the matching code if it is ahead. |
@@ -163,7 +176,7 @@ event <event_id> not confirmed by the broker: <failure> (<cause>)
 |-------------|--------|---------|--------|
 | `broker_unavailable` (WARNING) | `503` | The broker did not take the event in time or answered with a retriable error (`<cause>` is its name, for example `_MSG_TIMED_OUT`), or the local queue is full (`local_queue_full`). | Check `make up`. The client retries with the same `event_id`; the consumer drops a copy that did get through. |
 | `rejected` (ERROR) | `500` | The broker refused the message for good; `<cause>` is the Kafka error name. Sending it again fails the same way. | Look the error name up; it is a configuration or size problem, not an outage. |
-| `publisher_failed` (ERROR) | `500` | A fault in the API process; the event may or may not be on the topic. `<cause>` is `poll_thread_dead`, `no_delivery_report`, `delivery_callback_error` or `no_offset_in_report`. | See the `ERROR` line before it; restart the API for `poll_thread_dead`. |
+| `publisher_failed` (ERROR) | `500` | A fault in the API process; the event may or may not be on the topic (with `poll_thread_dead` it was not produced at all). `<cause>` is `poll_thread_dead`, `no_delivery_report`, `delivery_callback_error` or `no_offset_in_report`. | See the `ERROR` line before it; restart the API for `poll_thread_dead`. |
 
 The lines before a `publisher_failed`, all `ERROR`:
 
@@ -172,6 +185,11 @@ The lines before a `publisher_failed`, all `ERROR`:
   `KAFKA_DELIVERY_TIMEOUT_MS`. A bug.
 - `delivery report without an offset (partition <p>); answering unconfirmed`.
 - `delivery callback failed; answering unconfirmed`, with a traceback: a bug.
+
+When the API shuts down while the broker is unreachable or hanging, it logs
+`<n> message(s) without a delivery report after a <seconds> s flush (topic <topic>)` (WARNING).
+Those events may or may not be on the topic, and their requests had no `202`; a client that
+retries with the same `event_id` is counted once.
 
 ### `GET /stores/{store_id}/aggregates` answers `503` or `500`
 
@@ -210,3 +228,9 @@ run its cleanup. After `kill -9` or Ctrl+\ (SIGQUIT), find them and stop each wi
 ```sh
 pgrep -af 'event_pipeline.consumer|uvicorn'
 ```
+
+That also lists your own `make run` and `make consumer`. The script's services run in its log
+directory: `ls -l /proc/<pid>/cwd` points into a `measure-` directory for them.
+
+Under `make`, a Ctrl+C also prints make's own `make: *** [Makefile:<line>: measure] Interrupt`
+line after the script's.

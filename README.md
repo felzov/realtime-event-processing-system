@@ -10,10 +10,10 @@ poison events), not feature breadth.
 
 ## Status
 
-Phases 1–7 are built: the event contract, ingest, the consumer and its PostgreSQL aggregates, late
-events, duplicates with restarts and rebalances, the dead-letter path with replay, and failure
-tests. Phase 8 (documentation and measurements) is in progress. This is a learning project run on
-one machine, not a production service.
+All eight planned phases are built: the event contract, ingest, the consumer and its PostgreSQL
+aggregates, late events, duplicates with restarts and rebalances, the dead-letter path with
+replay, failure tests, and the documentation with measurements on one laptop. This is a learning
+project run on one machine, not a production service.
 
 - `POST /events` validates an event and answers `202` only after Kafka acknowledged it with
   `acks=all` ([ADR 0003](docs/adr/0003-ingest-acknowledgement.md)).
@@ -198,7 +198,8 @@ The full list, grouped by area, is in [docs/limitations.md](docs/limitations.md)
   replication factor 1, one API process; two consumers in a group are tested, larger groups not.
 - No client-side socket timeout: a database that hangs (rather than refusing connections) holds
   the consumer until the operating system gives up on the socket, minutes; a broker that hangs
-  holds its offset commit for as long as it hangs. Nothing is lost or counted twice meanwhile.
+  holds the consumer's offset commit for as long as it hangs. Nothing is lost or counted twice
+  meanwhile.
 - `ALLOWED_LATENESS_S` and `MAX_FUTURE_SKEW_S` are assumptions; nothing reports whether a window
   is final, and a replay can only add to the aggregates.
 - `processed_events` and `dead_letters` are never pruned, and dead letters have no API.

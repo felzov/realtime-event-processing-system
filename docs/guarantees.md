@@ -38,6 +38,8 @@ learning project run on one machine, not a production service: the
   and the lateness rule uses each event's own timestamps. Order decides only which copy of a
   reused `event_id` counts: the first one applied.
 - **Proved by.** `tests/integration/test_publisher.py::test_same_key_lands_on_the_same_partition`,
+  `tests/integration/test_replay.py::test_a_late_event_counts_after_raising_the_limit_and_a_second_replay_changes_nothing`
+  (a replayed event lands on its original partition: another producer, the same hash),
   `tests/unit/test_config.py::test_producer_config_sets_the_adr_0002_guarantees`,
   `tests/integration/test_topics.py::test_existing_topic_with_other_partition_count_fails_loudly`.
 - **What breaks it.** A producer outside this project that does not set `murmur2_random`; changing
@@ -66,7 +68,7 @@ learning project run on one machine, not a production service: the
 - **What breaks it.** With replication factor 1, "acknowledged" means written by one broker, not
   flushed to disk: a host crash can lose an acknowledged event (ADR 0002). An error answer does
   not mean the event was not written; a client must retry with the same `event_id`, and the
-  consumer then drops the copy. `/ready` does not detect a fatal producer error.
+  consumer then drops the copy.
 
 ## Events are versioned, typed, size-limited and validated at the boundary
 
@@ -120,9 +122,11 @@ learning project run on one machine, not a production service: the
   event's effect, or its dead letter, has committed. A crash at any point loses nothing: the event
   is either applied and its copy dropped on redelivery, or not applied and read again.
 - **Mechanism.** `enable.auto.commit=false`; the loop commits each message's offset itself,
-  synchronously, after the service call returned (`consumer/loop.py`). Any failure before that
-  stops the process without committing. A commit refused because the group's membership changed is
-  logged and the event may come back as a duplicate (ADR 0004, decision 10).
+  synchronously, after the service call returned (`consumer/loop.py`). A failure before that is
+  retried (a transient database error) or dead-lettered (an event the database rejects); the
+  process stops without committing if the retries run out, or at once for any other error. A
+  commit refused because the group's membership changed is logged and the event may come back as
+  a duplicate (ADR 0004, decision 10).
   [Architecture](architecture.md#consume-apply-commit) shows the crash points.
 - **Proved by.** `tests/unit/test_consumer_loop.py::test_offset_is_committed_after_the_apply_returns`,
   `tests/unit/test_consumer_loop.py::test_apply_error_stops_the_loop_without_committing`,
@@ -148,6 +152,7 @@ learning project run on one machine, not a production service: the
   unstamped events. Lateness is measured at ingest, so a consumer that is behind, restarted or
   replaying classifies an event the same way.
 - **Proved by.** `tests/unit/test_windows.py::test_offset_input_buckets_like_its_utc_equivalent`,
+  `tests/unit/test_lateness.py::test_events_are_classified_by_the_delay_to_ingest`,
   `tests/unit/test_lateness.py::test_the_window_plays_no_part`,
   `tests/api/test_events.py::test_an_event_from_the_future_is_422_and_not_published`,
   `tests/api/test_events.py::test_an_event_within_the_skew_or_late_is_accepted`,
@@ -171,11 +176,13 @@ learning project run on one machine, not a production service: the
   error. It stops the consumer at once, without committing (ADR 0006, decision 6). `make replay`
   publishes selected dead letters to the topic again.
 - **Proved by.** `tests/unit/test_consumer_loop.py::test_invalid_message_is_dead_lettered_logged_and_committed_without_applying`,
+  `tests/integration/test_consumer.py::test_events_that_do_not_count_are_skipped_without_blocking_and_replay_the_same`,
   `tests/unit/test_db_errors.py::test_class_22_and_23_reject_the_values_and_are_not_retried`,
   `tests/integration/test_consumer.py::test_an_event_the_database_rejects_is_dead_lettered_and_the_next_is_applied`,
   `tests/integration/test_consumer.py::test_a_lock_held_past_every_attempt_stops_the_consumer_without_committing`,
   `tests/integration/test_consumer.py::test_a_dead_letter_that_fails_to_commit_stops_the_consumer_and_is_written_on_restart`,
-  `tests/integration/test_replay.py::test_a_conflicting_duplicate_is_refused`.
+  `tests/integration/test_replay.py::test_a_conflicting_duplicate_is_refused` (refused again on
+  replay).
 - **What breaks it.** An event that triggers a bug in this project stops the consumer process
   without committing, so every partition it holds stops, not only that event's; every restart reads
   the event and stops again. In a group, the stopping consumer closes and leaves it, so the event's
